@@ -1,0 +1,16 @@
+[package]
+name = "store-folder"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+kr-proto = { path = "../../kr-proto" }
+
+[target.'cfg(windows)'.dependencies]
+# Latest stable on 2026-12-30.
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+
+[lints.rust]
+unsafe_code = "deny"

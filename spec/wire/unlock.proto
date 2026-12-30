@@ -1,0 +1,26 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+import "common.proto";
+
+// What a passkey's or a recovery key's secret opens. See unlock.md.
+message UnlockRecord {
+  VaultLocator locator = 1;
+  // The epoch that added this way to unlock, and the digest of its exact
+  // envelope. Whoever unlocks trusts this epoch and nothing earlier.
+  uint64 anchor_epoch = 2;
+  bytes anchor_digest = 3;
+  // The recovery member and its private keys.
+  bytes device_id = 4;
+  bytes principal_id = 5;
+  bytes signing_private_key = 6;
+  bytes kem_private_key = 7;
+}
+
+message VaultLocator {
+  // Its epoch is 1 and means nothing here.
+  VaultScope scope = 1;
+  bytes tenant_route = 2;
+  bytes vault_route = 3;
+}

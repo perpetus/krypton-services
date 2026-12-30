@@ -1,0 +1,16 @@
+[package]
+name = "krypton-sync"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "krypton_sync"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+kr-browser = { path = "../kr-browser" }
+
+[lints.rust]
+unsafe_code = "deny"

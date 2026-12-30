@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+import "common.proto";
+
+message DeviceHead {
+  // For an inline tail and spilled ranges (ADR-16).
+  reserved 6, 7;
+
+  VaultScope scope = 1;
+  bytes device_id = 2;
+  // Absent while the device hasn't written anything.
+  LogPoint tip = 3;
+  // What the device has applied, its own log included.
+  repeated VersionEntry applied = 4;
+  // At most one per collection.
+  repeated SnapshotRef snapshots = 5;
+}
+
+message SnapshotRef {
+  bytes collection_id = 1;
+  bytes snapshot_id = 2;
+  // Of the snapshot's exact envelope.
+  bytes envelope_digest = 3;
+  // How many segments the snapshot covers in all logs together.
+  uint64 segments = 4;
+}

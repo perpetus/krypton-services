@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+import "common.proto";
+
+message Snapshot {
+  // Each merge policy keeps its own tombstones.
+  reserved 9;
+  reserved "tombstones";
+
+  VaultScope scope = 1;
+  bytes author_device_id = 2;
+  bytes collection_id = 3;
+  repeated LogPoint frontier = 4;
+  uint32 merge_policy = 5;
+  uint32 merge_policy_version = 6;
+  // In the merge policy's own encoding. Present even if it is empty.
+  optional bytes collection_state = 7;
+  repeated bytes chunk_ids = 8;
+}

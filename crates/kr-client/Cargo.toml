@@ -1,0 +1,18 @@
+[package]
+name = "kr-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+kr-crypto = { path = "../kr-crypto" }
+kr-engine = { path = "../kr-engine" }
+kr-features = { path = "../kr-features" }
+kr-proto = { path = "../kr-proto" }
+
+[dev-dependencies]
+store-folder = { path = "../adapters/store-folder" }
+
+[lints]
+workspace = true

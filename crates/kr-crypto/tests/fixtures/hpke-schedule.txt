@@ -1,0 +1,12 @@
+# draft-ietf-hpke-pq-05 Appendix A.4.1, mode 0, KEM 0x0050, KDF 0x0001, AEAD 0x0001.
+# https://datatracker.ietf.org/doc/html/draft-ietf-hpke-pq-05#appendix-A.4.1
+hybrid_info = 34663634363532303666366532303631323034373732363536333639363136653230353537323665
+hybrid_shared_secret = 556ec9c8df352a315ec7fa6d72848b7f277a5f7181169a107d97b444d7bfa6ce
+hybrid_key = e1f50f15239d8c3cbd3fe992913bd365
+hybrid_base_nonce = 109dad0a50896f30a4cb478c
+# RFC 9180 Appendix A linked JSON, mode 0, KEM 0x0010, KDF 0x0001, AEAD 0x0002.
+# https://github.com/cfrg/draft-irtf-cfrg-hpke/blob/master/test-vectors.json
+p256_info = 4f6465206f6e2061204772656369616e2055726e
+p256_shared_secret = 48893fecd82f7c3456af6a42d8f56325d21e08c10fa81299986aaff54cde7b49
+p256_key = ee16802a936d5f544771131900ee6973d0551de9e852ece2ef34bf0d5f9e1d1d
+p256_base_nonce = 9bc50980832a7b4b58c40161

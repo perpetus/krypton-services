@@ -1,0 +1,5 @@
+# Stable channel and latest stable edition checked on 2026-12-30.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

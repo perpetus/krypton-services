@@ -1,0 +1,13 @@
+[package]
+name = "kr-features"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+kr-engine = { path = "../kr-engine" }
+kr-proto = { path = "../kr-proto" }
+
+[lints]
+workspace = true

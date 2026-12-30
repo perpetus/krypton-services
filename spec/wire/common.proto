@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+message VaultScope {
+  bytes tenant_id = 1;
+  bytes vault_id = 2;
+  VaultFlags vault_flags = 3;
+  uint64 epoch = 4;
+  uint32 profile_id = 5;
+}
+
+enum VaultFlags {
+  VAULT_FLAGS_UNSPECIFIED = 0;
+  VAULT_FLAGS_PERSONAL_NO_ESCROW = 1;
+  VAULT_FLAGS_MANAGED_TENANT = 2;
+}
+
+// Everything that a device wrote, up to and including this segment.
+message VersionEntry {
+  bytes device_id = 1;
+  uint64 sequence = 2;
+}
+
+// One segment in a device's log. The digest is of its exact envelope, and the
+// Lamport value is that of its last operation.
+message LogPoint {
+  bytes device_id = 1;
+  uint64 sequence = 2;
+  bytes digest = 3;
+  uint64 lamport = 4;
+}

@@ -1,0 +1,17 @@
+[package]
+name = "kr-crypto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
+kr-proto = { path = "../kr-proto" }
+zeroize = { version = "=1.9.2", default-features = false }
+
+[features]
+fips = ["aws-lc-rs/fips"]
+
+[lints]
+workspace = true

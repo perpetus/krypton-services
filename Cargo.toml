@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kr-proto",
+    "crates/kr-crypto",
+    "crates/kr-engine",
+    "crates/kr-features",
+    "crates/kr-client",
+    "crates/kr-browser",
+    "crates/krypton-sync",
+    "crates/adapters/store-folder",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.101.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# The browser loads the module at run time, so it is one library without spare
+# parts. Panics have to unwind, because the interface catches them.
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "unwind"
+debug = "line-tables-only"

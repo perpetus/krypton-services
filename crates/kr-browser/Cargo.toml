@@ -1,0 +1,18 @@
+[package]
+name = "kr-browser"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+kr-client = { path = "../kr-client" }
+kr-crypto = { path = "../kr-crypto" }
+kr-engine = { path = "../kr-engine" }
+kr-features = { path = "../kr-features" }
+kr-proto = { path = "../kr-proto" }
+store-folder = { path = "../adapters/store-folder" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+// A state lists each author once. `author` is a place in that list, from 0.
+
+// The payload of set and clear in lww-map/1.
+message LwwField {
+  uint32 field = 1;
+  // Left out by clear.
+  bytes value = 2;
+}
+
+message LwwState {
+  repeated bytes authors = 1;
+  repeated LwwEntity entities = 2;
+  // The 16-byte IDs of all deleted entities, one after the other.
+  bytes deleted_ids = 3;
+}
+
+message LwwEntity {
+  bytes entity_id = 1;
+  repeated LwwRegister registers = 2;
+}
+
+// The last write to a field. Without a value, the field was cleared.
+message LwwRegister {
+  uint32 field = 1;
+  uint64 lamport = 2;
+  uint32 author = 3;
+  uint64 sequence = 4;
+  uint32 index = 5;
+  optional bytes value = 6;
+}
+
+// The payload of create and move in ordered-tree/1.
+message TreeLocation {
+  // Absent for the root.
+  optional bytes parent_id = 1;
+  repeated uint32 position = 2;
+}
+
+message TreeState {
+  repeated bytes authors = 1;
+  // In the order of the stamps.
+  repeated TreeChange history = 2;
+}
+
+message TreeChange {
+  bytes entity_id = 1;
+  uint64 lamport = 2;
+  uint32 author = 3;
+  uint64 sequence = 4;
+  uint32 index = 5;
+  uint32 kind = 6;
+  // Absent for delete.
+  TreeLocation location = 7;
+}

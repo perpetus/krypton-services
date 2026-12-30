@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package krypton.sync.v1;
+
+import "common.proto";
+
+// Sealed under its own epoch's key. The wraps of that key stand before the
+// sealed record, as sync-records.md says.
+message MembershipRecord {
+  reserved 6;
+  reserved "wrapped_epoch_keys";
+
+  VaultScope scope = 1;
+  bytes author_device_id = 2;
+  // Of the previous record's exact envelope. Absent in the first epoch only.
+  optional bytes previous_record_digest = 3;
+  repeated Member members = 4;
+  optional bytes policy_digest = 5;
+  MembershipReason reason = 7;
+  // Secret. Opens the previous epoch. Absent in the first epoch only.
+  optional bytes previous_epoch_key = 8;
+  // Secret. Derives the names of stored objects. The same in every epoch.
+  bytes routing_key = 9;
+  // Exactly one for each device that this record removes.
+  repeated Cutoff cutoffs = 10;
+}
+
+message Member {
+  bytes device_id = 1;
+  bytes principal_id = 2;
+  Role role = 3;
+  bytes signing_public_key = 4;
+  bytes kem_public_key = 5;
+  // Absent for the vault's first owner only.
+  optional bytes added_by = 6;
+  // The route of this member's unlock object. Only for ROLE_USER_RECOVERY.
+  optional bytes unlock_route = 7;
+}
+
+// The last segment of a removed device that counts. Without a sequence and a
+// digest, nothing that it wrote counts.
+message Cutoff {
+  bytes device_id = 1;
+  optional uint64 sequence = 2;
+  optional bytes digest = 3;
+}
+
+enum Role {
+  reserved 7;
+  reserved "ROLE_RECOVERY";
+  ROLE_UNSPECIFIED = 0;
+  ROLE_OWNER = 1;
+  ROLE_ADMIN = 2;
+  ROLE_DEVICE = 3;
+  ROLE_EDITOR = 4;
+  ROLE_COMMENTER = 5;
+  ROLE_READER = 6;
+  ROLE_TENANT_AUTHORITY = 8;
+  ROLE_USER_RECOVERY = 9;
+  ROLE_ESCROW_RECOVERY = 10;
+}
+
+enum MembershipReason {
+  MEMBERSHIP_REASON_UNSPECIFIED = 0;
+  MEMBERSHIP_REASON_CREATE = 1;
+  MEMBERSHIP_REASON_ADD = 2;
+  MEMBERSHIP_REASON_REMOVE = 3;
+  MEMBERSHIP_REASON_ROTATE = 4;
+  MEMBERSHIP_REASON_ROLE_CHANGE = 5;
+  MEMBERSHIP_REASON_RECOVER = 6;
+}
