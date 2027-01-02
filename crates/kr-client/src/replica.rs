@@ -7,12 +7,13 @@ use std::ops::Range;
 
 use kr_engine::frontier::VersionVector;
 use kr_engine::log::{Log, Op, Segment, SnapshotRef, StagedApply};
-use kr_engine::{CollectionId, DeviceId, EntityId, Stamp};
+use kr_engine::{CollectionId, DeviceId, Digest, EntityId, Stamp};
 use kr_features::collection::{Collection, Policy};
 use kr_proto::diagnostics::{Error, ErrorCode};
 
 use crate::io::{Changes, Plan};
 use crate::journal::{self, Batch, Cursor, Journal};
+use crate::sizes::SegmentSizes;
 use crate::trace::Trace;
 
 /// The collections that this device syncs.
@@ -34,7 +35,11 @@ pub(crate) struct Replica {
     applying: Option<Plan>,
     /// This device's own snapshots.
     announced: BTreeMap<CollectionId, SnapshotRef>,
-    /// A collection is missing here that the log has already passed.
+    /// Snapshots that this device has read and that can't be used.
+    refused: BTreeSet<Digest>,
+    pub sizes: SegmentSizes,
+    /// A collection is missing here that the log has already passed, or this
+    /// device has read a log that doesn't count.
     pub incomplete: bool,
     changed: bool,
 }
@@ -70,6 +75,8 @@ impl Replica {
             plan,
             applying: None,
             announced: cursor.announced,
+            refused: BTreeSet::new(),
+            sizes: cursor.sizes,
             incomplete: false,
             changed: false,
         };
@@ -106,6 +113,12 @@ impl Replica {
 
     pub fn get(&self, collection: &CollectionId) -> Option<&Collection> {
         Some(&self.collections.get(collection)?.collection)
+    }
+
+    /// About how large a snapshot of it is.
+    pub fn size(&self, collection: &CollectionId) -> u64 {
+        let stored = self.collections.get(collection);
+        stored.map_or(0, |it| (it.state_size + it.deltas_size) as u64)
     }
 
     pub fn announced(&self) -> &BTreeMap<CollectionId, SnapshotRef> {
@@ -238,8 +251,22 @@ impl Replica {
     }
 
     pub fn announce(&mut self, collection: CollectionId, snapshot: SnapshotRef) {
-        self.announced.insert(collection, snapshot);
+        if !self.is_refused(&snapshot) {
+            self.announced.insert(collection, snapshot);
+            self.changed = true;
+        }
+    }
+
+    /// Never tries this snapshot again, and doesn't name it to others.
+    pub fn refuse(&mut self, digest: Digest) {
+        self.announced
+            .retain(|_, snapshot| snapshot.digest != digest);
+        self.refused.insert(digest);
         self.changed = true;
+    }
+
+    pub fn is_refused(&self, snapshot: &SnapshotRef) -> bool {
+        self.refused.contains(&snapshot.digest)
     }
 
     /// The host has seen a device's log up to here.
@@ -268,6 +295,7 @@ impl Replica {
             cuts: self.log.snapshot_cuts().as_ref().clone(),
             floor: self.floor.clone(),
             announced: self.announced.clone(),
+            sizes: self.sizes,
         };
         batch.put(journal::CURSOR, cursor.encode());
         // Until the host confirms, a restart has to repeat what it was doing.

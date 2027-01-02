@@ -13,6 +13,10 @@ use crate::audit::{PrincipalId, Role, TenantId};
 use crate::membership::{Cutoff, Member, Reason, Record, Vault};
 
 const MAX_PUBLIC_KEY: usize = 1249;
+/// What a member, a cutoff and all the rest take at most.
+const MEMBER_SIZE: usize = 2 * MAX_PUBLIC_KEY + 160;
+const CUTOFF_SIZE: usize = 96;
+const REST_SIZE: usize = 512;
 
 /// A membership record with the keys that its members get from it.
 #[derive(Clone)]
@@ -26,7 +30,9 @@ pub struct MembershipRecord {
 
 pub fn encode(content: &MembershipRecord) -> Vec<u8> {
     let record = &content.record;
-    let mut message = Writer::new();
+    // Growing would leave copies of the keys behind.
+    let size = record.members.len() * MEMBER_SIZE + record.cutoffs.len() * CUTOFF_SIZE + REST_SIZE;
+    let mut message = Writer::with_capacity(size);
     record.vault.scope(record.epoch).write(1, &mut message);
     message.present(2, &record.signed_by);
     if let Some(previous) = &record.previous {

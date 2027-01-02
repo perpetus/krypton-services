@@ -2,14 +2,14 @@
 //! it is time to sync and when a request is answered. After each call it does
 //! what `poll` asks for, until that has nothing left.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use kr_crypto::profile::MemberKeys;
 use kr_crypto::secret::Secret;
 use kr_engine::audit::PrincipalId;
-use kr_engine::log::{DeviceHead, Op};
-use kr_engine::membership::{Reason, Record, Vault};
+use kr_engine::log::{DeviceHead, Gap, Op, validate_points};
+use kr_engine::membership::{Record, Vault};
 use kr_engine::wire::segment::MAX_PAYLOAD;
 use kr_engine::{CollectionId, DeviceId, EntityId};
 use kr_features::collection::Collection;
@@ -62,7 +62,10 @@ pub struct Client<P: MemberKeys> {
     peers: Peers,
     snapshots: Snapshots,
     restart: Option<Restart>,
-    lost: Option<Lost>,
+    lost: Lost,
+    /// Whoever wrote this knows an epoch that this device hasn't found yet. It is
+    /// the first such segment, or none if it was the head.
+    ahead: BTreeMap<DeviceId, Option<NonZeroU64>>,
     proposal: Option<Proposal<P>>,
     /// Objects of ways to unlock that aren't part of the vault any more.
     forget: BTreeSet<Route>,
@@ -164,7 +167,8 @@ impl<P: MemberKeys> Client<P> {
             peers,
             snapshots: Snapshots::restore(journal).map_err(damaged)?,
             restart: None,
-            lost: None,
+            lost: Lost::new(),
+            ahead: BTreeMap::new(),
             proposal: None,
             forget: journal::under(journal, journal::FORGET)
                 .filter_map(|(_, route)| route.try_into().ok())
@@ -349,8 +353,20 @@ impl<P: MemberKeys> Client<P> {
                         collection,
                         envelope.as_deref(),
                         &self.vault,
-                        &self.replica,
+                        &mut self.replica,
                         &mut self.trace,
+                    );
+                }
+                Ok(())
+            }
+            Purpose::Check(device, sequence) => {
+                if let Some(restart) = &mut self.restart {
+                    restart.checked(
+                        (device, sequence),
+                        envelope.as_deref(),
+                        &self.vault,
+                        &mut self.replica,
+                        &self.trace,
                     );
                 }
                 Ok(())
@@ -381,6 +397,10 @@ impl<P: MemberKeys> Client<P> {
             (Purpose::PutSnapshot(collection), Stored::Done) => {
                 self.snapshots
                     .stored(collection, &mut self.replica, &mut self.io.batch);
+                Ok(())
+            }
+            (Purpose::PutSnapshot(collection), Stored::Conflict) => {
+                self.snapshots.conflict(collection, &mut self.io.batch);
                 Ok(())
             }
             (Purpose::PutUnlock(epoch), Stored::Done) => {
@@ -418,16 +438,21 @@ impl<P: MemberKeys> Client<P> {
             self.peers.answered(&me);
             return Ok(());
         };
-        if self.is_ahead(&me, &envelope) {
+        if self.is_ahead(&me, &envelope, None) {
             return Ok(());
         }
-        let head = open_head(&me, &envelope, &self.vault, &self.trace)?;
+        let head = match open_head(&me, &envelope, &self.vault, &self.trace) {
+            Ok(head) => head,
+            // As good as none. The next one replaces it.
+            Err(error) => {
+                self.trace.failed(&error);
+                self.peers.answered(&me);
+                return Ok(());
+            }
+        };
         let mine = self.replica.log.frontier().point(&me);
-        if let Some((tip, mine)) = head.tip.zip(mine)
-            && tip.sequence == mine.sequence
-            && tip != mine
-        {
-            return Err(self.trace.error(ErrorCode::EngineChainConflict));
+        if let Some((tip, mine)) = head.tip.zip(mine) {
+            validate_points(mine, tip, self.trace.context)?;
         }
         // An older copy of the journal doesn't know all that the host has seen.
         for (&device, &sequence) in head.applied.iter() {
@@ -440,6 +465,7 @@ impl<P: MemberKeys> Client<P> {
             }
         }
         self.genesis = None;
+        self.peers.told(&head.gaps);
         self.published = Some(head);
         self.peers.answered(&me);
         self.peers.refresh(&self.vault, &mut self.replica);
@@ -451,7 +477,7 @@ impl<P: MemberKeys> Client<P> {
             self.peers.answered(&device);
             return Ok(());
         };
-        if self.is_ahead(&device, &envelope) {
+        if self.is_ahead(&device, &envelope, None) {
             return Ok(());
         }
         self.peers
@@ -472,34 +498,68 @@ impl<P: MemberKeys> Client<P> {
         envelope: Option<Vec<u8>>,
     ) -> Result<(), Error> {
         let Some(envelope) = envelope else {
-            // Only a snapshot can make up for it.
-            self.peers.hold(&device);
-            self.lost = self.lost.max(Some((device, sequence)));
-            self.reading = true;
+            self.lose(
+                device,
+                sequence,
+                self.trace.error(ErrorCode::EngineChainGap),
+            );
             return Ok(());
         };
-        if self.is_ahead(&device, &envelope) {
+        if self.is_ahead(&device, &envelope, Some(sequence)) {
             return Ok(());
         }
-        self.peers
-            .segment(
-                (device, sequence),
-                &envelope,
-                &self.vault,
-                &self.replica,
-                &self.trace,
-            )
-            .or_else(|error| self.give_up(device, error))
+        let outcome = self.peers.segment(
+            (device, sequence),
+            &envelope,
+            &self.vault,
+            &mut self.replica,
+            &self.trace,
+        );
+        if let Err(error) = outcome {
+            self.lose(device, sequence, error);
+        }
+        Ok(())
+    }
+
+    /// Only a snapshot can make up for this segment.
+    fn lose(&mut self, device: DeviceId, sequence: NonZeroU64, error: Error) {
+        self.peers.hold(&device);
+        let lost = self.lost.entry(device).or_insert((sequence, error));
+        if sequence < lost.0 {
+            *lost = (sequence, error);
+        }
+        self.reading = true;
     }
 
     /// Whether the author knows an epoch that this device has to read first.
-    fn is_ahead(&mut self, device: &DeviceId, envelope: &[u8]) -> bool {
+    fn is_ahead(
+        &mut self,
+        device: &DeviceId,
+        envelope: &[u8],
+        sequence: Option<NonZeroU64>,
+    ) -> bool {
         let is_ahead = self.vault.is_behind(envelope, self.trace.context);
         if is_ahead {
             self.peers.hold(device);
             self.probing = true;
+            let first = self.ahead.entry(*device).or_insert(sequence);
+            *first = (*first).min(sequence);
         }
         is_ahead
+    }
+
+    /// There is no such epoch, or its file isn't there yet.
+    fn give_up_ahead(&mut self) -> Result<(), Error> {
+        let missing = self.trace.error(ErrorCode::EngineChainGap);
+        for (device, sequence) in std::mem::take(&mut self.ahead) {
+            match sequence {
+                Some(sequence) => self.lose(device, sequence, missing),
+                // Its own head is as good as none.
+                None if device == self.vault.identity.device => self.peers.answered(&device),
+                None => self.give_up(device, missing)?,
+            }
+        }
+        Ok(())
     }
 
     fn receive_epoch(&mut self, envelope: Option<Vec<u8>>) -> Result<(), Error> {
@@ -511,7 +571,7 @@ impl<P: MemberKeys> Client<P> {
         if self.proposal.as_ref().is_some_and(Proposal::is_contested) {
             self.connected = false;
         }
-        Ok(())
+        self.give_up_ahead()
     }
 
     fn epoch_stored(&mut self, epoch: NonZeroU64, answer: Stored) -> Result<(), Error> {
@@ -538,34 +598,29 @@ impl<P: MemberKeys> Client<P> {
     }
 
     fn accept(&mut self, envelope: Vec<u8>) -> Result<(), Error> {
-        if let Err(error) = self.vault.accept(&envelope, &mut self.trace) {
-            if error.code == ErrorCode::AuthRevoked {
-                return Err(error);
+        let recovered = match self.vault.accept(&envelope, &mut self.trace) {
+            Ok(recovered) => recovered,
+            Err(error) if error.code == ErrorCode::AuthRevoked => return Err(error),
+            Err(error) => {
+                self.trace.failed(&error);
+                self.notices.push(Notice::BadEpoch(error));
+                self.probing = false;
+                if self.proposal.take().is_some() {
+                    self.notices.push(Notice::ChangeFailed(error));
+                }
+                // What no member signed is only in the way. But if a member did,
+                // the vault may have a new key, and nothing goes out under the
+                // old one.
+                if error.code != ErrorCode::ProtoBadSignature {
+                    self.connected = false;
+                }
+                return Ok(());
             }
-            self.trace.failed(&error);
-            self.notices.push(Notice::BadEpoch(error));
-            self.probing = false;
-            if self.proposal.take().is_some() {
-                self.notices.push(Notice::ChangeFailed(error));
-            }
-            // What no member signed is only in the way. But if a member did, the
-            // vault may have a new key, and nothing goes out under the old one.
-            if error.code != ErrorCode::ProtoBadSignature {
-                self.connected = false;
-            }
-            return Ok(());
-        }
+        };
         let record = self.vault.record(self.trace.context)?;
         self.io.batch.put(journal::epoch(record.epoch), envelope);
         self.notices.push(Notice::Members);
-        if record.reason == Reason::Recover {
-            let new = record
-                .members
-                .iter()
-                .find(|(_, member)| member.added_by == Some(record.signed_by));
-            let new = new.map(|(device, _)| Notice::Recovered(*device));
-            self.notices.extend(new);
-        }
+        self.notices.extend(recovered.map(Notice::Recovered));
         let digest = record.digest;
         if let Some(mut proposal) = self.proposal.take() {
             if proposal.is(&digest) {
@@ -579,6 +634,7 @@ impl<P: MemberKeys> Client<P> {
             }
         }
         self.reading = true;
+        self.ahead.clear();
         self.peers.refresh(&self.vault, &mut self.replica);
         Ok(())
     }
@@ -638,6 +694,12 @@ impl<P: MemberKeys> Client<P> {
     fn advance(&mut self) -> Result<(), Error> {
         self.start_over()?;
         while self.seal_and_merge()? {}
+        // What this device had read of a log can turn out not to count.
+        if self.replica.incomplete && !self.reading && self.restart.is_none() {
+            self.reading = true;
+            self.start_over()?;
+            while self.seal_and_merge()? {}
+        }
         if self.connected && self.is_ready() && self.genesis.is_none() {
             self.write_snapshots()?;
             self.seal_proposal();
@@ -651,9 +713,14 @@ impl<P: MemberKeys> Client<P> {
             && !self.probing
             && self.peers.is_up_to_date()
             && self.author.outbox().is_empty()
+            && self.io.count(|asked| matches!(asked, Purpose::Segment(..))) == 0
         {
             self.reading = false;
-            self.restart = Restart::plan(&self.vault, &self.replica, self.lost.take());
+            let lost = std::mem::take(&mut self.lost);
+            self.restart = Restart::plan(&self.vault, &self.replica, lost);
+        }
+        if let Some(restart) = &mut self.restart {
+            restart.compare(&self.vault, &self.replica, self.published.as_ref());
         }
         let Some(restart) = self.restart.take_if(|restart| restart.is_ready()) else {
             return Ok(());
@@ -667,14 +734,22 @@ impl<P: MemberKeys> Client<P> {
         match outcome {
             Ok(()) => {
                 self.peers.restarted(&self.vault, &mut self.replica);
-                Ok(())
             }
-            Err(None) => Ok(()),
-            Err(Some((device, _))) => {
-                let error = self.trace.error(ErrorCode::EngineChainGap);
-                self.give_up(device, error)
+            Err((lost, tried)) => {
+                for (device, (sequence, error)) in lost {
+                    // No snapshot helps against a newer version of the format.
+                    if error.code != ErrorCode::ProtoUnsupported {
+                        self.peers.missed(&device, Gap { sequence, tried });
+                    }
+                    self.give_up(device, error)?;
+                }
             }
         }
+        // Another sync can have begun meanwhile, and be done with the heads.
+        if self.reading {
+            return self.start_over();
+        }
+        Ok(())
     }
 
     /// Edits are sealed before anything else is applied. Otherwise they would
@@ -711,7 +786,7 @@ impl<P: MemberKeys> Client<P> {
     fn write_snapshots(&mut self) -> Result<(), Error> {
         if self.can_write()
             && self.author.outbox().is_empty()
-            && self.peers.is_caught_up(&self.replica)
+            && self.peers.is_at_rest(&self.replica)
         {
             self.snapshots.write(
                 &self.vault,
@@ -747,7 +822,7 @@ impl<P: MemberKeys> Client<P> {
 
     /// The object of a way to unlock stays as long as the vault has that member.
     fn keep_unlocks(&mut self) -> Result<(), Error> {
-        if self.forget.is_empty() || self.proposal.is_some() {
+        if !self.current || self.probing || self.forget.is_empty() || self.proposal.is_some() {
             return Ok(());
         }
         let members = &self.vault.record(self.trace.context)?.members;
@@ -801,16 +876,18 @@ impl<P: MemberKeys> Client<P> {
             let purpose = Purpose::PutEpoch(NonZeroU64::MIN);
             self.io.put(key, envelope, PutMode::Immutable, purpose);
         }
-        let route = self.vault.names().device(&me);
-        for (&sequence, envelope) in self.author.outbox().iter().take(MAX_UPLOADS) {
-            let purpose = Purpose::PutSegment(sequence);
-            if !self.io.waits_for(purpose) {
-                let key = keys.segment(route, sequence);
-                self.io
-                    .put(key, envelope.clone(), PutMode::Immutable, purpose);
+        if self.current && !self.probing {
+            let route = self.vault.names().device(&me);
+            for (&sequence, envelope) in self.author.outbox().iter().take(MAX_UPLOADS) {
+                let purpose = Purpose::PutSegment(sequence);
+                if !self.io.waits_for(purpose) {
+                    let key = keys.segment(route, sequence);
+                    self.io
+                        .put(key, envelope.clone(), PutMode::Immutable, purpose);
+                }
             }
+            self.snapshots.request(&self.vault, &mut self.io);
         }
-        self.snapshots.request(&self.vault, &mut self.io);
         if let Some(proposal) = &self.proposal {
             proposal.request(&self.vault, &mut self.io);
         } else if self.current && !self.probing {
@@ -842,11 +919,16 @@ impl<P: MemberKeys> Client<P> {
             tip: applied.point(&me),
             applied: applied.version(),
             snapshots: self.replica.announced().clone(),
+            gaps: self.peers.gaps(&self.replica),
         };
         let is_news = self.published.as_ref().is_none_or(|published| {
-            let told: u64 = published.applied.iter().map(|(_, last)| last.get()).sum();
+            let told = published
+                .applied
+                .iter()
+                .fold(0_u64, |sum, (_, last)| sum.saturating_add(last.get()));
             head.tip != published.tip
                 || head.snapshots != published.snapshots
+                || head.gaps != published.gaps
                 || applied.segments() >= told.saturating_add(ACKNOWLEDGE)
         });
         if is_news {

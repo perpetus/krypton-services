@@ -43,7 +43,7 @@ pub fn bootstrap<'a>(
             return Err(context.error(ErrorCode::EngineSnapshotCut));
         }
         log.validate_cut(&snapshot.frontier, context)?;
-        if !within_cutoffs(&snapshot.frontier, membership) {
+        if !matches_cutoffs(&snapshot.frontier, membership) {
             return Err(context.error(ErrorCode::EngineSnapshotCut));
         }
     }
@@ -75,8 +75,18 @@ pub fn bootstrap<'a>(
     ))
 }
 
-/// A snapshot can hold what a removed device wrote after its cutoff, if its
-/// author hadn't heard of the removal. Such a snapshot doesn't count (ADR-19).
+/// Whether a snapshot counts (ADR-19). If its author hadn't heard of a removal,
+/// it can hold what the removed device wrote after its cutoff. And if it holds
+/// less, nothing shows that it is part of the log that leads to the cutoff.
+pub fn matches_cutoffs(cut: &Frontier, membership: &MembershipChain) -> bool {
+    cut.points()
+        .all(|(device, point)| match membership.removed(&device) {
+            None => true,
+            Some(cutoff) => cutoff == Some((point.sequence, point.digest)),
+        })
+}
+
+/// Whether what a device has read can still lead to the cutoffs.
 pub fn within_cutoffs(cut: &Frontier, membership: &MembershipChain) -> bool {
     cut.points()
         .all(|(device, point)| match membership.removed(&device) {

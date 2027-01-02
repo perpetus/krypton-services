@@ -289,3 +289,37 @@ fn a_browser_may_know_better() {
     first.settle();
     assert_eq!(first.names(Spaces)[1], "a very long name");
 }
+
+/// A browser keeps a Space that has open tabs, although another device deleted
+/// it. That is no reason to give it back to everybody.
+#[test]
+fn what_a_browser_keeps_does_not_come_back() {
+    let folder = Folder::new();
+    let (mut first, key) = Profile::create(&folder, "First", fresh());
+    let mut second = Profile::join(&folder, "Second", fresh(), &key);
+    first.add(Spaces, "Busy");
+    first.settle();
+    second.settle();
+    let mut state = second.state.borrow_mut();
+    let busy = state.browser.lists[&Spaces].items[1].id;
+    state.keeps.push(busy);
+    drop(state);
+    first.remove(Spaces, "Busy");
+    first.settle();
+    second.settle();
+    assert_eq!(second.names(Spaces), ["Home", "Busy"]);
+
+    second.add(Spaces, "Notes");
+    second.edit(Spaces, |list| list.items.swap(1, 2));
+    second.settle();
+    second.restart();
+    second.settle();
+    assert_eq!(second.names(Spaces), ["Home", "Notes", "Busy"]);
+    first.settle();
+    assert_eq!(first.names(Spaces), ["Home", "Notes"]);
+
+    // Later its tabs are closed.
+    second.state.borrow_mut().keeps.clear();
+    second.remove(Spaces, "Busy");
+    settle(&mut [first, second]);
+}

@@ -105,7 +105,8 @@ impl<F: KeyFingerprint> FolderStore<F> {
             Err(error) if error.code == ErrorCode::StorePrecondition => {
                 match self.read(key, bytes.len(), context) {
                     Ok(Some(existing)) if existing == bytes => Ok(written(bytes, context)),
-                    Ok(_) => Err(error),
+                    Ok(Some(_)) => Err(error),
+                    Ok(None) => Err(context.error(ErrorCode::StoreBusy)),
                     Err(different) if different.code == ErrorCode::StoreSize => {
                         Err(error.caused_by(different.code))
                     }

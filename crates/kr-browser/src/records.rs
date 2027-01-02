@@ -5,6 +5,7 @@ use kr_crypto::fips1::Fips1;
 use kr_crypto::profile::MemberKeys;
 use kr_proto::diagnostics::{Context, Error, ErrorCode};
 use kr_proto::wire::{Fields, Writer, once, required};
+use zeroize::Zeroizing;
 
 /// This device's private keys. The host protects this record with the system's
 /// key store before it writes it anywhere.
@@ -20,7 +21,10 @@ pub(crate) const SET_UP: &str = "browser/ready";
 /// memory that the writer outgrew.
 const KEYS_CAPACITY: usize = 8 * 1024;
 
-pub(crate) fn encode_keys(identity: &Identity<Fips1>, context: Context) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode_keys(
+    identity: &Identity<Fips1>,
+    context: Context,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let missing = || context.error(ErrorCode::CryptoKey);
     let signing = Fips1.private_signing_key(&identity.signing, context)?;
     let kem = Fips1.private_kem_key(&identity.kem, context)?;
@@ -28,7 +32,7 @@ pub(crate) fn encode_keys(identity: &Identity<Fips1>, context: Context) -> Resul
     record.present(1, &identity.device);
     record.present(2, signing.ok_or_else(missing)?.expose());
     record.present(3, kem.ok_or_else(missing)?.expose());
-    Ok(record.finish())
+    Ok(Zeroizing::new(record.finish()))
 }
 
 pub(crate) fn decode_keys(record: &[u8], context: Context) -> Result<Identity<Fips1>, Error> {

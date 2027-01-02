@@ -16,10 +16,10 @@ use crate::store::Store;
 
 const FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../spec/vectors/vault-1.txt"
+    "/../../spec/vectors/vault-2.txt"
 );
 const TITLE: &str = "\
-# A whole vault of format 1, profile kr-fips-1, in hex. All keys are samples.
+# A whole vault of format 2, profile kr-fips-1, in hex. All keys are samples.
 # `secret` is a recovery key. `map` and `tree` are the merged states of the
 # collections 01.. (lww-map/1) and 02.. (ordered-tree/1). Every other line is a
 # stored object under its key. The vault has had two devices. One was removed.
@@ -27,7 +27,7 @@ const TITLE: &str = "\
 ";
 
 #[test]
-fn a_vault_of_format_1_can_be_unlocked_and_read() {
+fn a_vault_of_format_2_can_be_unlocked_and_read() {
     let file = std::fs::read_to_string(FILE).unwrap();
     let mut store = Store::default();
     for line in file.lines().filter(|line| !line.starts_with('#')) {

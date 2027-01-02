@@ -88,6 +88,8 @@ impl Changes {
 pub(crate) enum Purpose {
     Head(DeviceId),
     Segment(DeviceId, NonZeroU64),
+    /// The same, but only to see whether it can still be read.
+    Check(DeviceId, NonZeroU64),
     Epoch(NonZeroU64),
     Snapshot(CollectionId),
     Unlock,

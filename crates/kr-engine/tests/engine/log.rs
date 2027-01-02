@@ -64,12 +64,20 @@ fn head(author: u8, tip: Option<LogPoint>, applied: VersionVector) -> DeviceHead
         tip,
         applied,
         snapshots: Default::default(),
+        gaps: Default::default(),
     }
 }
 
 fn observe(log: &mut Log, head: DeviceHead) -> Result<bool, ErrorCode> {
     let step = log.observe_head(head, context());
     step.map(|step| step.value).map_err(|error| error.code)
+}
+
+#[test]
+fn a_head_must_advance_lamport_past_the_restored_frontier() {
+    let mut log = Log::new(frontier([(A, point(2, 2, 10))]));
+    let head = head(A, Some(point(3, 3, 10)), versions([(A, 3)]));
+    assert_eq!(observe(&mut log, head), Err(EngineChainConflict));
 }
 
 #[test]
@@ -264,13 +272,13 @@ fn snapshots_that_contradict_a_log_are_refused() {
     let twice = [twice.clone(), twice];
     assert_eq!(start(&here, &vault, &twice).err(), Some(EngineSnapshotCut));
 
-    // What a removed device wrote after its end counts in no snapshot.
+    // What a removed device wrote after its end counts in no snapshot. And if one
+    // ends before that, nothing shows that it holds the same log.
     vault.remove(C, Some(point(2, 2, 4)));
     let with = |last: LogPoint| frontier([(A, point(5, 5, 10)), (C, last)]);
-    assert_eq!(judge(&here, &vault, with(point(1, 1, 2))), Ok(()));
     assert_eq!(judge(&here, &vault, with(point(2, 2, 4))), Ok(()));
-    for late in [point(2, 9, 4), point(3, 3, 6)] {
-        assert_eq!(judge(&here, &vault, with(late)), Err(EngineSnapshotCut));
+    for other in [point(1, 1, 2), point(2, 9, 4), point(3, 3, 6)] {
+        assert_eq!(judge(&here, &vault, with(other)), Err(EngineSnapshotCut));
     }
 }
 

@@ -215,6 +215,13 @@ impl World {
         settle(&mut self.devices, &mut self.store);
         self.part();
         self.check_nothing_lost();
+        for device in &self.devices {
+            assert!(
+                device.client.is_current(),
+                "seed {}: a device waits for nothing",
+                self.seed
+            );
+        }
 
         // A new device gets the same from what is stored.
         let device = self.devices[0].let_in(Role::Owner, &mut self.store, &mut self.random);

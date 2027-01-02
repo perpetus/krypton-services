@@ -233,6 +233,9 @@ impl OrderedTree {
                     return Err(ErrorCode::FeatureConflict);
                 }
             } else {
+                if pending.len() == MAX_HISTORY - self.history.len() {
+                    return Err(ErrorCode::QuotaExceeded);
+                }
                 pending.insert(stamp, operation);
             }
         }

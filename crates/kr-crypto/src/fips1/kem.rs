@@ -131,24 +131,27 @@ fn valid_pq_encoding(public: &[u8; PQ_PUBLIC_SIZE]) -> bool {
     })
 }
 
+pub(super) fn parse_public(public: &[u8]) -> Option<(&[u8], &[u8], agreement::ParsedPublicKey)> {
+    if public.len() != KEM_PUBLIC_KEY_SIZE {
+        return None;
+    }
+    let (pq, point) = public.split_first_chunk::<PQ_PUBLIC_SIZE>()?;
+    if !valid_pq_encoding(pq) || !uncompressed(point) {
+        return None;
+    }
+    let peer =
+        agreement::ParsedPublicKey::try_from(agreement::UnparsedPublicKey::new(&ECDH_P256, point))
+            .ok()?;
+    Some((pq, point, peer))
+}
+
 pub(super) fn encapsulate(
     public: &[u8],
     context: Context,
 ) -> Result<(Encapsulation, SharedSecret), Error> {
-    let invalid = || crypto_error(context, ErrorCode::CryptoKey);
     let unavailable = || crypto_error(context, ErrorCode::CryptoUnavailable);
-    if public.len() != KEM_PUBLIC_KEY_SIZE {
-        return Err(invalid());
-    }
-    let (pq, point) = public
-        .split_first_chunk::<PQ_PUBLIC_SIZE>()
-        .ok_or_else(invalid)?;
-    if !valid_pq_encoding(pq) || !uncompressed(point) {
-        return Err(invalid());
-    }
-    let peer =
-        agreement::ParsedPublicKey::try_from(agreement::UnparsedPublicKey::new(&ECDH_P256, point))
-            .map_err(|_| invalid())?;
+    let (pq, point, peer) =
+        parse_public(public).ok_or_else(|| crypto_error(context, ErrorCode::CryptoKey))?;
     let pq = kem::EncapsulationKey::new(&ML_KEM_768, pq).map_err(|_| unavailable())?;
     let (ciphertext, ss_pq) = pq.encapsulate().map_err(|_| unavailable())?;
     let ephemeral = agreement::PrivateKey::generate(&ECDH_P256).map_err(|_| unavailable())?;

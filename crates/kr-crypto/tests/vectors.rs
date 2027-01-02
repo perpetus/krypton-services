@@ -126,6 +126,8 @@ fn reproduces_or_verifies_every_profile_vector() {
     assert_eq!(take("chunk_id"), names.chunk(message));
     assert_eq!(take("collection_key"), collection.expose());
     assert_eq!(take("segment_object_key"), key.expose());
+    let commitment = Fips1.epoch_commitment(&epoch_key, &scope, diagnostics);
+    assert_eq!(take("epoch_commitment"), commitment.unwrap());
     let old_signer = take("signing_public_key");
     let signature = take("signature").try_into().unwrap();
     assert!(Fips1.verify(&old_signer, &[b"vector ", b"message"], &signature));

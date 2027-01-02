@@ -16,6 +16,17 @@ message DeviceHead {
   repeated VersionEntry applied = 4;
   // At most one per collection.
   repeated SnapshotRef snapshots = 5;
+  // Where the device is stuck. At most one per log.
+  repeated Gap gaps = 8;
+}
+
+// A segment of another device that this one can't read, because it is damaged
+// or not stored any more.
+message Gap {
+  bytes device_id = 1;
+  uint64 sequence = 2;
+  // Snapshots of up to this many segments didn't help.
+  uint64 tried = 3;
 }
 
 message SnapshotRef {

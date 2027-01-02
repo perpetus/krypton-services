@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use kr_crypto::profile::Profile;
 use kr_engine::DeviceId;
 use kr_engine::frontier::LogPoint;
-use kr_engine::log::{DeviceHead, Segment};
+use kr_engine::log::{DeviceHead, Gap, Segment};
 use kr_engine::membership::Cutoff;
 use kr_engine::wire::{head, segment};
 use kr_proto::diagnostics::{Error, ErrorCode};
@@ -21,10 +21,25 @@ use crate::vault::{VAULT_WIDE, VaultState};
 
 /// How many segments of one device are on their way or wait at a time.
 const WINDOW: u64 = 16;
+/// A segment can also just be late. Others hear of it after this many syncs.
+const PATIENCE: u32 = 4;
+/// Where files are often late, it takes up to this many. Each time costs the
+/// others new snapshots.
+const MAX_PATIENCE: u32 = 128;
 
-#[derive(Default)]
 pub(crate) struct Peers {
     peers: BTreeMap<DeviceId, Peer>,
+    /// How many syncs the next gap has to last. Doubles with each that is told.
+    patience: u32,
+}
+
+impl Default for Peers {
+    fn default() -> Self {
+        Self {
+            peers: BTreeMap::new(),
+            patience: PATIENCE,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +56,27 @@ struct Peer {
     proved: bool,
     /// Nothing more is asked about it for now.
     held: bool,
+    /// Where this device can't go on.
+    gap: Option<OpenGap>,
+}
+
+#[derive(Clone, Copy)]
+struct OpenGap {
+    gap: Gap,
+    /// For how many syncs it couldn't go on.
+    syncs: u32,
+    /// The others hear of it.
+    told: bool,
+}
+
+/// Whether a removed device's log leads to its cutoff.
+enum Proof {
+    Done,
+    /// Some of it isn't read yet.
+    Missing,
+    /// It does, but not from what this device has applied. It got to see another
+    /// log than whoever removed the device.
+    Forked,
 }
 
 /// Why nothing more can be read from one device.
@@ -117,6 +153,61 @@ impl Peers {
             .all(|(device, peer)| applied.sequence(device) >= peer.target)
     }
 
+    /// Whether nothing that is still on its way could change the data. The rest
+    /// is behind a gap.
+    pub fn is_at_rest(&self, replica: &Replica) -> bool {
+        let applied = replica.log.frontier();
+        self.peers.iter().all(|(device, peer)| {
+            let Some(next) = applied.sequence(device).checked_add(1) else {
+                return true;
+            };
+            let is_stuck = peer.held && peer.gap_at(next).is_some();
+            next > peer.target || is_stuck || peer.waiting.contains_key(&next)
+        })
+    }
+
+    /// Neither the segment nor a snapshot could be read in this sync.
+    pub fn missed(&mut self, device: &DeviceId, gap: Gap) {
+        let Some(peer) = self.peers.get_mut(device) else {
+            return;
+        };
+        let before = peer.gap.filter(|old| old.gap.sequence == gap.sequence);
+        let (syncs, told) =
+            before.map_or((1, false), |old| (old.syncs.saturating_add(1), old.told));
+        let tells = !told && syncs >= self.patience;
+        peer.gap = Some(OpenGap {
+            gap,
+            syncs,
+            told: told || tells,
+        });
+        if tells {
+            self.patience = MAX_PATIENCE.min(self.patience * 2);
+        }
+    }
+
+    /// Takes over what this device told the others before.
+    pub fn told(&mut self, gaps: &BTreeMap<DeviceId, Gap>) {
+        for (device, gap) in gaps {
+            if let Some(peer) = self.peers.get_mut(device) {
+                peer.gap.get_or_insert(OpenGap {
+                    gap: *gap,
+                    syncs: PATIENCE,
+                    told: true,
+                });
+            }
+        }
+    }
+
+    /// What this device needs a snapshot for.
+    pub fn gaps(&self, replica: &Replica) -> BTreeMap<DeviceId, Gap> {
+        let applied = replica.log.frontier();
+        let gaps = self.peers.iter().filter_map(|(device, peer)| {
+            let open = peer.gap_at(applied.sequence(device).checked_add(1)?)?;
+            open.told.then_some((*device, open.gap))
+        });
+        gaps.collect()
+    }
+
     /// Nothing more is asked about it until the next pull or epoch.
     pub fn hold(&mut self, device: &DeviceId) {
         if let Some(peer) = self.peers.get_mut(device) {
@@ -163,18 +254,11 @@ impl Peers {
         (device, sequence): (DeviceId, NonZeroU64),
         envelope: &[u8],
         vault: &VaultState<P>,
-        replica: &Replica,
+        replica: &mut Replica,
         trace: &Trace,
     ) -> Result<(), Error> {
-        let route = vault.names().device(&device);
-        let key = vault.locator.keys().segment(route, sequence);
-        let (scope, record) = vault.open_signed(&device, &key, envelope, trace.context)?;
-        let segment = segment::decode(&record, &scope, vault.profile.digest(envelope))
-            .and_then(|segment| replica.check(&segment).map(|()| segment))
-            .map_err(|code| trace.error(code))?;
-        if (segment.device, segment.sequence) != (device, sequence) {
-            return Err(trace.error(ErrorCode::ProtoBody));
-        }
+        let segment = open_segment((device, sequence), envelope, vault, replica, trace)?;
+        replica.sizes.add(envelope);
         if let Some(peer) = self.peers.get_mut(&device)
             && sequence.get() <= peer.target
         {
@@ -228,11 +312,19 @@ impl Peers {
             return Ok(false);
         };
         let applied = replica.log.frontier().point(&device);
-        let sequence = applied.map_or(0, |point| point.sequence.get()) + 1;
+        let last = applied.map_or(0, |point| point.sequence.get());
         // After starting over from a snapshot, older ones are left.
-        peer.waiting.retain(|waiting, _| *waiting >= sequence);
-        if !peer.is_proved(applied, trace)? {
+        peer.waiting.retain(|waiting, _| *waiting > last);
+        let Some(sequence) = last.checked_add(1) else {
             return Ok(false);
+        };
+        match peer.prove(sequence, applied, trace)? {
+            Proof::Done => (),
+            Proof::Missing => return Ok(false),
+            Proof::Forked => {
+                replica.incomplete = true;
+                return Ok(false);
+            }
         }
         let Some(segment) = peer.waiting.remove(&sequence) else {
             return Ok(false);
@@ -273,11 +365,13 @@ impl Peers {
             if heads_only {
                 continue;
             }
-            let first = applied.sequence(&device) + 1;
+            let Some(first) = applied.sequence(&device).checked_add(1) else {
+                continue;
+            };
             // A removed device's log has to be complete before any of it counts.
             let last = match peer.cutoff {
                 Some(_) => peer.target,
-                None => peer.target.min(first + WINDOW - 1),
+                None => peer.target.min(first.saturating_add(WINDOW - 1)),
             };
             let mut asked = io
                 .count(|purpose| matches!(purpose, Purpose::Segment(other, _) if *other == device))
@@ -297,32 +391,65 @@ impl Peers {
 }
 
 impl Peer {
+    /// The gap, unless a snapshot has led past it.
+    fn gap_at(&self, next: u64) -> Option<OpenGap> {
+        self.gap.filter(|open| open.gap.sequence.get() >= next)
+    }
+
     /// Whoever was removed could have changed its log since. Only the one that
-    /// leads to the cutoff counts.
-    fn is_proved(&mut self, applied: Option<LogPoint>, trace: &Trace) -> Result<bool, Error> {
+    /// leads to the cutoff counts. `next` comes after what is `applied`.
+    fn prove(
+        &mut self,
+        next: u64,
+        applied: Option<LogPoint>,
+        trace: &Trace,
+    ) -> Result<Proof, Error> {
         let Some(Some((last, digest))) = self.cutoff else {
-            return Ok(true);
+            return Ok(Proof::Done);
         };
-        let first = applied.map_or(0, |point| point.sequence.get()) + 1;
-        if first > last.get() {
-            return Ok(true);
+        let mut rest = next..=last.get();
+        if self.proved || rest.is_empty() {
+            return Ok(Proof::Done);
         }
-        if self.proved || (first..=last.get()).any(|next| !self.waiting.contains_key(&next)) {
-            return Ok(self.proved);
+        if rest.any(|sequence| !self.waiting.contains_key(&sequence)) {
+            return Ok(Proof::Missing);
         }
-        let mut previous = applied.map(|point| point.digest);
-        for segment in self.waiting.values() {
-            if segment.previous != previous {
+        let mut expected = Some(digest);
+        for segment in self.waiting.range(next..=last.get()).rev() {
+            let (_, segment) = segment;
+            if expected != Some(segment.digest) {
                 return Err(trace.error(ErrorCode::EngineChainConflict));
             }
-            previous = Some(segment.digest);
+            expected = segment.previous;
         }
-        if previous != Some(digest) {
-            return Err(trace.error(ErrorCode::EngineChainConflict));
+        if expected == applied.map(|point| point.digest) {
+            self.proved = true;
+            Ok(Proof::Done)
+        } else if applied.is_some() {
+            Ok(Proof::Forked)
+        } else {
+            Err(trace.error(ErrorCode::EngineChainConflict))
         }
-        self.proved = true;
-        Ok(true)
     }
+}
+
+pub(crate) fn open_segment<P: Profile>(
+    (device, sequence): (DeviceId, NonZeroU64),
+    envelope: &[u8],
+    vault: &VaultState<P>,
+    replica: &Replica,
+    trace: &Trace,
+) -> Result<Segment, Error> {
+    let route = vault.names().device(&device);
+    let key = vault.locator.keys().segment(route, sequence);
+    let (scope, record) = vault.open_signed(&device, &key, envelope, trace.context)?;
+    let segment = segment::decode(&record, &scope, vault.profile.digest(envelope))
+        .and_then(|segment| replica.check(&segment).map(|()| segment))
+        .map_err(|code| trace.error(code))?;
+    if (segment.device, segment.sequence) != (device, sequence) {
+        return Err(trace.error(ErrorCode::ProtoBody));
+    }
+    Ok(segment)
 }
 
 pub(crate) fn open_head<P: Profile>(

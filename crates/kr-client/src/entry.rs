@@ -226,9 +226,16 @@ impl<P: MemberKeys + Clone> Entry<P> {
         envelope: Option<Vec<u8>>,
     ) -> Result<Stage<P>, Error> {
         if let Some(envelope) = envelope {
-            vault.accept(&envelope, &mut self.trace)?;
-            self.epochs.insert(epoch, envelope);
-            return Ok(Stage::Latest(vault, newcomer));
+            match vault.accept(&envelope, &mut self.trace) {
+                Ok(_) => {
+                    self.epochs.insert(epoch, envelope);
+                    return Ok(Stage::Latest(vault, newcomer));
+                }
+                Err(error) if newcomer.is_none() && error.code == ErrorCode::ProtoBadSignature => {
+                    self.trace.failed(&error);
+                }
+                Err(error) => return Err(error),
+            }
         }
         let Some((identity, candidate)) = newcomer else {
             return Ok(Stage::Done(vault));

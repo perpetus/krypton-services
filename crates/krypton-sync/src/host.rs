@@ -38,7 +38,7 @@ pub fn problem(problem: Problem) -> u32 {
 }
 
 impl Host for Bridge {
-    fn save(&mut self, batch: Batch) -> bool {
+    fn save(&mut self, batch: &Batch) -> bool {
         let puts = batch.puts.iter().map(|(key, value)| KsRecord {
             key: borrow(key.as_bytes()),
             value: borrow(value),

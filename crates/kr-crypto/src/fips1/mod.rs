@@ -12,6 +12,7 @@ mod wrap;
 
 use kr_proto::diagnostics::{ComponentId, Context, Entropy, Error, ErrorCode};
 use kr_proto::envelope::{ObjectKind, ProfileId, SIGNATURE_SIZE};
+use kr_proto::scope::Scope;
 use kr_proto::{CollectionId, Digest};
 use zeroize::Zeroize;
 
@@ -58,6 +59,24 @@ impl Profile for Fips1 {
 
     fn keyed_id(&self, key: &Secret, domain: &[u8], input: &[u8]) -> Digest {
         derive::keyed_id(key, domain, input)
+    }
+
+    fn epoch_commitment(
+        &self,
+        key: &Secret,
+        scope: &Scope,
+        context: Context,
+    ) -> Result<Digest, Error> {
+        derive::epoch_commitment(key, scope)
+            .map_err(|_| crypto_error(context, ErrorCode::CryptoUnavailable))
+    }
+
+    fn valid_signing_key(&self, public_key: &[u8]) -> bool {
+        keys::verifying_key(public_key).is_some()
+    }
+
+    fn valid_kem_key(&self, public_key: &[u8]) -> bool {
+        kem::parse_public(public_key).is_some()
     }
 
     fn collection_key(

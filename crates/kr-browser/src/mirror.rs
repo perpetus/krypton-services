@@ -53,8 +53,10 @@ impl Mirror {
             };
             edit.complete(entity, &item, merged);
             let mut position = position(merged, &entity);
-            if position.is_none() && kind.can_grow() {
-                let next = Position::between(last.as_ref(), None)?;
+            if position.is_none()
+                && kind.can_grow()
+                && let Ok(next) = Position::between(last.as_ref(), None)
+            {
                 edit.place(entity, &next);
                 last = Some(next.clone());
                 position = Some(next);
@@ -65,7 +67,12 @@ impl Mirror {
                 item,
             });
         }
-        Ok((Self { kind, entries }, edit))
+        let mut mirror = Self { kind, entries };
+        // Another device can have put something where nothing fits behind it.
+        if kind.can_grow() && mirror.entries.iter().any(|entry| entry.position.is_none()) {
+            mirror.place(&mut edit)?;
+        }
+        Ok((mirror, edit))
     }
 
     /// Takes over what the browser has now, and says what the user changed.
@@ -173,17 +180,22 @@ impl Mirror {
     }
 
     /// The browser has taken over this target, and now has these items. Maybe it
-    /// knows better than the vault what it can show.
-    pub fn adopt(self, items: Vec<Item>) -> Self {
+    /// knows better than the vault what it can show. If it kept something that is
+    /// gone from the vault, that stays the same thing. It isn't new.
+    pub fn adopt(self, items: Vec<Item>, previous: Option<&Self>) -> Self {
         let mut known: BTreeMap<u64, Entry> = self
             .entries
             .into_iter()
             .map(|entry| (entry.item.id, entry))
             .collect();
+        let kept = previous.map_or(&[][..], |previous| &previous.entries);
         let entries = items
             .into_iter()
             .filter_map(|item| {
-                let entry = known.remove(&item.id)?;
+                let entry = known.remove(&item.id).or_else(|| {
+                    let mut kept = kept.iter();
+                    kept.find(|entry| entry.item.id == item.id).cloned()
+                })?;
                 Some(Entry { item, ..entry })
             })
             .collect();
@@ -323,4 +335,64 @@ fn read_entry(message: &[u8]) -> Result<Entry, ErrorCode> {
         position: position.flatten(),
         item,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use kr_engine::{OpId, Stamp};
+    use kr_features::lww_map::Change;
+
+    use super::*;
+
+    struct Counter(u8);
+
+    impl Entropy for Counter {
+        fn fill(&mut self, output: &mut [u8]) -> bool {
+            self.0 += 1;
+            output.fill(self.0);
+            true
+        }
+    }
+
+    fn space(id: u64, name: &str) -> Item {
+        let fields = BTreeMap::from([(2, name.as_bytes().to_vec())]);
+        Item { id, fields }
+    }
+
+    /// Any device can put something at the very end. The others still find a
+    /// place for what they have.
+    #[test]
+    fn a_list_with_a_full_end_can_be_joined() {
+        let mut merged = LwwMap::default();
+        let last = Position::from_digits(vec![u16::MAX; 64]).unwrap();
+        let entity = [0x42; 16];
+        let mut set = |sequence, change| {
+            let sequence = NonZeroU64::new(sequence).unwrap();
+            let op = OpId {
+                device: [1; 32],
+                sequence,
+                index: 0,
+            };
+            let lamport = sequence;
+            merged.apply(entity, Stamp { lamport, op }, change);
+        };
+        set(1, Change::Create);
+        let mut fields = [(POSITION, order::encode(&last)), (2, b"Last".to_vec())].into_iter();
+        while let Some((field, value)) = fields.next() {
+            set(3 - fields.len() as u64, Change::Set { field, value });
+        }
+
+        let items = vec![space(1, "Home"), space(2, "Mine"), space(3, "Last")];
+        let (mirror, edit) = Mirror::join(Kind::Spaces, items, &merged, &mut Counter(9)).unwrap();
+        let positions: Vec<_> = mirror
+            .entries
+            .iter()
+            .map(|it| it.position.clone())
+            .collect();
+        assert!(positions.iter().all(Option::is_some) && positions.is_sorted_by(|a, b| a < b));
+        assert_eq!(mirror.entries[2].entity, entity);
+        assert!(!edit.ops.is_empty());
+    }
 }

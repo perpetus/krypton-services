@@ -14,7 +14,7 @@ use kr_crypto::object::{self, SealedObject};
 use kr_crypto::profile::{MemberKeys, Profile};
 use kr_crypto::secret::Secret;
 use kr_engine::audit::Role;
-use kr_engine::membership::{MembershipChain, Record, Vault};
+use kr_engine::membership::{MembershipChain, Reason, Record, Vault, may_remove};
 use kr_engine::wire::membership::{self, MembershipRecord};
 use kr_engine::{CollectionId, DeviceId, Digest};
 use kr_proto::diagnostics::{Context, Entropy, Error, ErrorCode};
@@ -131,10 +131,10 @@ impl<P: Profile> VaultState<P> {
                 bytes,
                 trace.context,
             )?;
-            state.admit(epoch, trace)?;
+            let _ = state.admit(epoch, trace)?;
         }
         while let Some(bytes) = state.next_epoch().and_then(|next| epochs.get(&next)) {
-            state.accept(bytes, trace)?;
+            let _ = state.accept(bytes, trace)?;
         }
         Ok(state)
     }
@@ -158,29 +158,59 @@ impl<P: Profile> VaultState<P> {
 
     /// Judges the epoch after the latest one. `AuthRevoked` means that it leaves
     /// this member out.
-    pub fn accept(&mut self, envelope: &[u8], trace: &mut Trace) -> Result<(), Error> {
+    pub fn accept(
+        &mut self,
+        envelope: &[u8],
+        trace: &mut Trace,
+    ) -> Result<Option<DeviceId>, Error> {
         let profile = &self.profile;
         let next = self
             .next_epoch()
             .ok_or_else(|| trace.error(ErrorCode::EngineChainGap))?;
         let path = self.locator.keys().membership(next);
         let context = self.object(next, &path);
-        let (signer, verified) = self
-            .record(trace.context)?
+        let inspected = Envelope::inspect(envelope, trace.context).map_err(|error| {
+            if error.code == ErrorCode::ProtoUnsupported {
+                error
+            } else {
+                trace.error(ErrorCode::ProtoBadSignature)
+            }
+        })?;
+        let previous = self.record(trace.context)?;
+        let (signer, role, verified) = previous
             .members
             .iter()
             .filter(|(_, member)| may_change_members(member.role))
             .find_map(|(device, member)| {
                 let key = &member.signing_public_key;
-                let verified = object::verify(profile, &context, key, envelope, trace.context);
-                Some((*device, verified.ok()?))
+                let verified =
+                    object::verify_inspected(profile, &context, key, &inspected, trace.context);
+                Some((*device, member.role, verified.ok()?))
             })
             .ok_or_else(|| trace.error(ErrorCode::ProtoBadSignature))?;
         let sealed = SealedEpoch::new(profile, context.scope, verified, trace.context)?;
-        let route = self.names().device(&self.identity.device);
+        let names = self.names();
+        let route = names.device(&self.identity.device);
+        let routes: BTreeSet<_> = sealed.routes().collect();
+        if !routes.contains(&route) {
+            let mut remains_owner = false;
+            let mut retained = 0;
+            for (device, member) in &previous.members {
+                if routes.contains(&names.device(device)) {
+                    retained += 1;
+                    remains_owner |= member.role == Role::Owner;
+                } else if !may_remove(role, member.role) {
+                    return Err(trace.error(ErrorCode::AuthDenied));
+                }
+            }
+            if !remains_owner || retained != routes.len() {
+                return Err(trace.error(ErrorCode::AuthDenied));
+            }
+            return Err(trace.error(ErrorCode::AuthRevoked));
+        }
         let key = sealed
             .epoch_key(profile, &self.identity.kem, Some(route))
-            .ok_or_else(|| trace.error(ErrorCode::AuthRevoked))?;
+            .ok_or_else(|| trace.error(ErrorCode::ProtoAuthentication))?;
         let digest = profile.digest(envelope);
         let epoch = open_epoch(profile, &context, &sealed, key, digest, trace.context)?;
         if epoch.content.record.signed_by != signer {
@@ -328,7 +358,11 @@ impl<P: Profile> VaultState<P> {
     }
 
     /// Judges a record whose signature is verified, and keeps its key.
-    pub fn admit(&mut self, epoch: OpenedEpoch, trace: &mut Trace) -> Result<(), Error> {
+    pub fn admit(
+        &mut self,
+        epoch: OpenedEpoch,
+        trace: &mut Trace,
+    ) -> Result<Option<DeviceId>, Error> {
         let OpenedEpoch {
             content,
             key,
@@ -350,6 +384,19 @@ impl<P: Profile> VaultState<P> {
         if !consistent {
             return Err(trace.error(ErrorCode::ProtoBody));
         }
+        let previous = self.chain.latest();
+        let mut added = members
+            .iter()
+            .filter(|(device, _)| previous.is_none_or(|old| !old.members.contains_key(*device)));
+        if added.clone().any(|(_, member)| {
+            !self.profile.valid_signing_key(&member.signing_public_key)
+                || !self.profile.valid_kem_key(&member.kem_public_key)
+        }) {
+            return Err(trace.error(ErrorCode::CryptoKey));
+        }
+        let recovered = (content.record.reason == Reason::Recover)
+            .then(|| added.next().map(|(device, _)| *device))
+            .flatten();
         let rotated = current.is_some_and(|current| !current.same_as(&key));
         let number = content.record.epoch;
         let stage = self.chain.stage(content.record, rotated, trace.context)?;
@@ -357,7 +404,7 @@ impl<P: Profile> VaultState<P> {
         let commit = self.chain.commit(stage, trace.context)?;
         trace.take(commit);
         self.epoch_keys.insert(number, key);
-        Ok(())
+        Ok(recovered)
     }
 }
 
@@ -412,8 +459,7 @@ fn open_epoch<P: Profile>(
     digest: Digest,
     context: Context,
 ) -> Result<OpenedEpoch, Error> {
-    let vault_key = profile.collection_key(&key, &object.scope.vault_id, &VAULT_WIDE, context)?;
-    let body = sealed.open(profile, object, &vault_key, context)?;
+    let body = sealed.open(profile, object, &key, context)?;
     let content = body
         .record(ObjectKind::Membership)
         .and_then(|record| membership::decode(record, &object.scope, digest))

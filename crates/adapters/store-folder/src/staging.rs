@@ -11,7 +11,9 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 const STALE_AFTER: Duration = Duration::from_hours(24);
 
 pub(crate) fn sweep(folder: &Path) -> io::Result<()> {
-    let cutoff = SystemTime::now() - STALE_AFTER;
+    let Some(cutoff) = SystemTime::now().checked_sub(STALE_AFTER) else {
+        return Ok(());
+    };
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         if entry.file_name().to_str().is_some_and(is_stage_name) {

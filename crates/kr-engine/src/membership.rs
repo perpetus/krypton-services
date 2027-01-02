@@ -348,10 +348,7 @@ impl MembershipChain {
                 }
             } else {
                 removed = true;
-                if signer.role != Role::Owner
-                    && signer.role != Role::TenantAuthority
-                    && privileged(old.role)
-                {
+                if !may_remove(signer.role, old.role) {
                     return Err(context.error(ErrorCode::AuthDenied));
                 }
             }
@@ -426,6 +423,15 @@ impl MembershipChain {
             return Err(denied());
         }
         Ok(())
+    }
+}
+
+/// Whether this role may remove a member of the given role.
+pub fn may_remove(signer: Role, member: Role) -> bool {
+    match signer {
+        Role::Owner | Role::TenantAuthority => true,
+        Role::Admin => !privileged(member),
+        _ => false,
     }
 }
 

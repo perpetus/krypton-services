@@ -14,6 +14,8 @@ Each device has a journal on its own disk. The host writes each batch in one tra
 
 ## Writing
 
+Nothing goes out in a session before the device knows the latest epoch. It can have been removed meanwhile, or the key can be a new one.
+
 1. Save the user's edits as drafts. A newer edit replaces the drafts that it makes pointless.
 2. Seal all drafts into segments before applying anything new from others. Otherwise an edit would look newer than changes that the user hadn't seen.
 3. Save the sealed segments, then store them. They may go out side by side *(16)*.
@@ -37,36 +39,55 @@ A device that only reads still stores its head now and then *(every 64 applied s
 
 **A damaged log** stops only that device's log. The others go on, and the damaged one is tried again with the next sync.
 
-**A missing segment** can have been collected. Read the heads again, then start over from snapshots that cover it. If there are none, treat the log as damaged.
+**A segment that is missing or damaged** can have been collected. Read the heads again, then start over from snapshots that cover it. If there are none, treat the log as damaged.
+
+**Before starting over** by choice, check that every applied segment that the snapshots don't cover can still be read. If one can't be, keep the data as it is.
+
+**A gap that stays.** After four syncs that were stuck at the same segment, the device names it in its head, together with how many segments the snapshots cover that didn't help. Any device that has read further, and knows no snapshot with more segments, writes new ones of every collection. It does so once per gap and session. After three gaps in a session, it also waits until there are 64 segments more than the newest snapshot covers. A segment that was only late costs nobody a snapshot this way. Where files are often late for longer than that, each request doubles the number of syncs that the next gap has to last, up to 128. The count starts again with each session.
+
+**A device's own head** that can't be read counts as missing. The next one replaces it.
+
+**An epoch that others know and this device doesn't find** counts as a missing segment, or as a damaged log if only the head says so.
 
 ## Epochs
 
 - **One winner.** Epochs are created without replacing anything. Two devices that want the same number can't both succeed. The loser reads the winner's epoch, checks its own change against it and tries the next number.
-- **Judging.** Try the keys of the members who may change members. Check the signature, find the own wrap, open the record, then apply the rules in [sync records](sync-records.md#who-may-change-what). An epoch that such a member signed and that has no wrap for this device means that it was removed.
+- **Judging.** Try the keys of the members who may change members. Check the signature, find the own wrap, open the record, then apply the rules in [sync records](sync-records.md#who-may-change-what). If it has no wrap for this device, the device can't read why. It counts as removed only if the signer may remove every member whose route is missing, an owner is left, and every route is that of a member. Otherwise the epoch is invalid.
 - **Garbage in the slot.** Anyone who can write to the store can fill the next slot. If no member signed it, syncing goes on and only changes to the members fail. The user has to hear about it.
 - **Signed but not understood.** If a member did sign it, it may carry a new key. Nothing goes out any more in this session, because it could be under the old one.
 - **After a removal or a rotation**, the device that did it writes new snapshots of every collection. Then nobody needs the old key for the current data any more.
+- **The object of a way to unlock** is noted before it is stored, and goes when the vault no longer has that member. The note stays until the latest epoch was read, because the browser can have ended right after a removal was stored.
 
 ## Snapshots and starting over
 
-A snapshot is due *(256 segments after the best one that is known, plus 32 for each writer with a lower ID)*. So usually one device writes it. A device writes one only when it has applied everything that it knows of. A state that doesn't fit in one object isn't written.
+A snapshot is due once the segments since the best one that is known have as many bytes together as half of the snapshot, and at least *(64 KiB)*. Each writer waits *(an eighth)* longer for every writer with a lower ID, so usually one device writes it. The bytes are an estimate: the number of segments times the average size of those that this device has seen. A small edit stays a small file this way, and what the snapshots cost grows with what the user changes, not with how much data there is. A device writes one only when it has applied everything that it knows of, every removed device's log up to its cutoff included. A state that doesn't fit in one object isn't written.
 
 A device starts over from snapshots when
 
 - it is new;
 - it is far behind *(64 segments)*, and there is a better snapshot of every collection;
 - a segment is gone;
-- it has applied something of a removed device that doesn't count any more. Then it has to, even without a snapshot.
+- it has applied something of a removed device that doesn't count any more, or segments that turn out not to lead to the cutoff. Then it has to, even without a snapshot.
 
 How:
 
 1. For each collection, take the announced snapshot that covers the most. If it is missing or invalid, take the next one.
-2. The common starting point is, for every device, the lowest sequence that all these snapshots cover. A collection without a snapshot covers nothing.
-3. Read the logs from there. Skip each operation that its own collection's snapshot already covers.
-4. Until the logs are as far as they were before, neither write nor hand anything to the browser. Otherwise the user would see older data.
-5. Then the browser compares everything once. What the vault once had and doesn't have any more was deleted. What it never had is new and becomes an edit.
+2. Check where they end. For every device in a frontier, the stated digest and last Lamport value have to be right:
+   - They are if they equal the cutoff, the newest head of that device, or what this device has applied itself.
+   - Otherwise read that one segment and compare it.
+   - If it isn't stored any more, it is enough that the device's own head goes at least that far.
 
-Snapshots that contradict each other or this device's own knowledge are left out. The logs decide.
+   A device that believed a wrong end would go on from it, and its own log would no longer fit for anybody.
+3. The common starting point is, for every device, the lowest sequence that all these snapshots cover. A collection without a snapshot covers nothing.
+4. Read the logs from there. Skip each operation that its own collection's snapshot already covers.
+5. Until the logs are as far as they were before, neither write nor hand anything to the browser. Otherwise the user would see older data.
+6. Then the browser compares everything once. What the vault once had and doesn't have any more was deleted. What it never had is new and becomes an edit.
+
+Snapshots that contradict each other or this device's own knowledge are left out. The logs decide. A device remembers a snapshot that was wrong until the session ends and doesn't read it again. If it announced that snapshot itself, it stops doing so.
+
+A sync can begin while a device starts over. Then it reads the heads again and goes on once it has started over.
+
+**What isn't checked.** Whoever may write can put wrong values into a snapshot whose ends are right. They could write the same values as edits, but those would show who did it.
 
 ## Joining
 

@@ -7,7 +7,7 @@ use kr_crypto::epoch::{self, Epoch};
 use kr_crypto::names::Names;
 use kr_crypto::object::SealedObject;
 use kr_crypto::profile::{MemberKeys, Profile};
-use kr_crypto::secret::Secret;
+use kr_crypto::secret::{Secret, SecretBytes};
 use kr_engine::DeviceId;
 use kr_engine::audit::{PrincipalId, Role};
 use kr_engine::frontier::Frontier;
@@ -117,7 +117,7 @@ pub(crate) fn create<P: MemberKeys>(
         key,
         routes,
     };
-    state.admit(epoch, trace)?;
+    let _ = state.admit(epoch, trace)?;
     Ok((state, sealed))
 }
 
@@ -223,6 +223,8 @@ fn seal<P: Profile>(
     let names = state.names();
     let profile = &state.profile;
     let vault_key = profile.collection_key(key, &record.vault.vault_id, &VAULT_WIDE, context)?;
+    // It holds keys.
+    let encoded = SecretBytes::new(membership::encode(content));
     epoch::seal(
         profile,
         &state.object(record.epoch, &path),
@@ -234,7 +236,7 @@ fn seal<P: Profile>(
                 .iter()
                 .map(|(device, member)| (names.device(device), member.kem_public_key.as_slice()))
                 .collect(),
-            record: &membership::encode(content),
+            record: encoded.expose(),
         },
         &state.identity.signing,
         context,

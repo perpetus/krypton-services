@@ -65,7 +65,18 @@ pub fn verify<'a, P: Profile>(
     envelope: &'a [u8],
     context: Context,
 ) -> Result<VerifiedEnvelope<'a>, Error> {
-    Envelope::inspect(envelope, context)?.verify(
+    let envelope = Envelope::inspect(envelope, context)?;
+    verify_inspected(profile, object, signer_public_key, &envelope, context)
+}
+
+pub fn verify_inspected<'a, P: Profile>(
+    profile: &P,
+    object: &ObjectContext<'_>,
+    signer_public_key: &[u8],
+    envelope: &Envelope<'a>,
+    context: Context,
+) -> Result<VerifiedEnvelope<'a>, Error> {
+    envelope.verify(
         object,
         &Verifier {
             profile,

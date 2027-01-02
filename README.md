@@ -11,9 +11,12 @@ There is no Krypton account and no server. Sync works through a folder that the 
 Known gaps:
 
 - Another device joins by typing the recovery key. Pairing two devices and passkeys aren't defined yet.
-- It runs on Windows. It builds for Windows on ARM and hasn't run there. macOS and Linux are untested.
+- It runs on Windows and, outside the browser so far, on Linux. It builds for Windows on ARM and hasn't run there. macOS is untested.
 - Real cloud folders, network shares and power loss are untested.
 - If two devices change who belongs to the vault at the same moment through a cloud drive, they can drift apart, and one has to join again.
+- Whoever may write to a vault can put wrong values into a snapshot, and nothing shows that it was them. Members are the user's own devices, so this matters once vaults are shared.
+- A member that may change members can block further changes with a signed epoch that isn't valid, until its file is deleted.
+- The audit chain is written down and implemented, but no client uses it yet.
 - Old data in the folder isn't cleaned up yet.
 
 ## How it works

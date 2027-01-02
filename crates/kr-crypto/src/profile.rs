@@ -4,6 +4,7 @@
 
 use kr_proto::diagnostics::{Context, Error};
 use kr_proto::envelope::{ObjectKind, ProfileId, SIGNATURE_SIZE};
+use kr_proto::scope::Scope;
 use kr_proto::{CollectionId, Digest};
 
 use crate::secret::{Secret, SecretBytes};
@@ -23,6 +24,17 @@ pub trait Profile {
 
     /// An opaque name for `input` that only holders of `key` can compute.
     fn keyed_id(&self, key: &Secret, domain: &[u8], input: &[u8]) -> Digest;
+
+    fn epoch_commitment(
+        &self,
+        key: &Secret,
+        scope: &Scope,
+        context: Context,
+    ) -> Result<Digest, Error>;
+
+    fn valid_signing_key(&self, public_key: &[u8]) -> bool;
+
+    fn valid_kem_key(&self, public_key: &[u8]) -> bool;
 
     fn collection_key(
         &self,

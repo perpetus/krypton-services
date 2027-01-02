@@ -29,6 +29,7 @@ AWS-LC does every cryptographic operation, through `aws-lc-rs` 1.20.0. Our code 
 - **Keyed name.** `HMAC(key, u64(len(domain)) ‖ domain ‖ input)`. The length prefix keeps two domains from meeting.
 - **Collection key.** `HKDF(epoch key, vault_id, "Krypton sync kr-fips-1 collection key\0" ‖ collection_id, 32)`.
 - **Object key.** `HKDF(collection key, empty, "Krypton sync kr-fips-1 object key\0" ‖ kind ‖ object_id, 32)`. `kind` is the envelope's kind byte. `object_id` is the object's full ASCII protocol key.
+- **Epoch commitment.** `HKDF(epoch key, vault_id, "Krypton sync kr-fips-1 epoch commitment\0" ‖ scope, 32)`. `scope` is what the envelope binds from `tenant_id` to `epoch`. Two keys with the same commitment would be a collision in HMAC-SHA-256. It is compared in constant time.
 - **P-256 public keys.** 65 bytes, uncompressed SEC1: `04 ‖ X ‖ Y`. Reject every other length and form, the point at infinity and any point off the curve.
 - **Signing key.** AWS-LC generates it. Its private form is the 32-byte scalar, its public form a P-256 public key.
 - **Key wrap key.** AWS-LC generates both halves.
@@ -71,8 +72,8 @@ The wrap is a single-shot HPKE base-mode seal (RFC 9180) with the hybrid KEM of 
 
 ## Checks
 
-- `spec/vectors/kr-fips-1.txt` holds this profile's vectors. An independent Rust implementation wrote the digest, name, derivation, signature and sealing values before the move to AWS-LC, so they also compare the two libraries.
+- `spec/vectors/kr-fips-1.txt` holds this profile's vectors. An independent Rust implementation wrote the digest, name, derivation, signature and sealing values before the move to AWS-LC, so they also compare the two libraries. The epoch commitment comes from Python's `hmac`.
 - The primitives and the wrap are checked against RFC 4231, RFC 5869, the GCM reference values, RFC 9180's key schedule and the drafts' MLKEM768-P256 vectors.
-- `spec/vectors/records.txt` holds one plain record of each kind, and `spec/vectors/vault-1.txt` a whole stored vault with the secret that unlocks it. Neither file is ever written again: every later version has to read them.
-- A second reader was written in another language, with another Protobuf library and another cryptographic library, and shares no code with this project (2026-12-30). From the secret in `vault-1.txt` it opened every epoch, checked every signature and got the same data. Its author also wrote the first reader, so it finds mistakes in the code rather than in the design.
+- `spec/vectors/records.txt` holds one plain record of each kind, and `spec/vectors/vault-2.txt` a whole stored vault with the secret that unlocks it. From the first release with sync on, neither file is ever written again: every later version has to read them. `vault-1.txt` held membership without a commitment. No release used that, and the file is gone.
+- A second reader was written in another language, with another Protobuf library and another cryptographic library, and shares no code with this project (2026-12-30). From the secret in `vault-1.txt`, the format before the commitment, it opened every epoch, checked every signature and got the same data. Its author also wrote the first reader, so it finds mistakes in the code rather than in the design.
 - No independent review has been done yet, and one is required before the profile protects real data.

@@ -49,17 +49,21 @@ unsafe extern "C" fn look(folder: KsBytes, context: *mut c_void, found: Found) -
 }
 
 /// # Safety
-/// The pointers are valid, as the header asks.
+/// The pointers are valid, as the header asks, or null.
 unsafe fn begin(
     host: *const KsHost,
     setup: *const KsSetup,
     failure: *mut KsFailure,
     begin: impl FnOnce(Bridge, Setup) -> Result<Session<Bridge>, Trouble>,
 ) -> *mut KsSession {
-    let session = guard(|| {
-        // SAFETY: The caller promises it.
-        let (bridge, setup) = unsafe { (Bridge::new(*host), read::setup(&*setup)) };
-        begin(bridge, setup)
+    // SAFETY: The caller promises it.
+    let given = unsafe { host.as_ref().zip(setup.as_ref()) };
+    let session = given.and_then(|(host, setup)| {
+        guard(|| {
+            // SAFETY: As above.
+            let (bridge, setup) = unsafe { (Bridge::new(*host), read::setup(setup)) };
+            begin(bridge, setup)
+        })
     });
     let trouble = match session {
         Some(Ok(session)) => return Box::into_raw(Box::new(KsSession(Some(session)))),
@@ -71,8 +75,10 @@ unsafe fn begin(
         problem: host::problem(trouble.problem),
         code: borrow(code.as_bytes()),
     };
-    // SAFETY: The caller promises it.
-    unsafe { failure.write(reason) };
+    if !failure.is_null() {
+        // SAFETY: The caller promises it.
+        unsafe { failure.write(reason) };
+    }
     ptr::null_mut()
 }
 
@@ -110,7 +116,7 @@ unsafe extern "C" fn open(
     let open = |host, setup| {
         // SAFETY: The header asks for valid arguments.
         let journal = unsafe { read::journal(records, count) };
-        Session::open(host, setup, &journal)
+        Session::open(host, setup, journal)
     };
     // SAFETY: As above.
     unsafe { begin(host, setup, failure, open) }
@@ -133,8 +139,8 @@ unsafe fn with(session: *mut KsSession, work: impl FnOnce(&mut Session<Bridge>))
     };
     let done = guard(|| session.0.as_mut().map(work));
     if done.is_none() {
-        // Even dropping it could fail after a panic.
-        std::mem::forget(session.0.take());
+        // It holds keys and an open folder. Even dropping it could fail now.
+        guard(|| drop(session.0.take()));
     }
     done.flatten().is_some()
 }
@@ -146,7 +152,11 @@ unsafe extern "C" fn run(session: *mut KsSession) -> bool {
 
 unsafe extern "C" fn update(session: *mut KsSession, browser: *const KsBrowser) -> bool {
     // SAFETY: The header asks for valid arguments.
-    unsafe { with(session, |session| session.update(read::browser(&*browser))) }
+    let Some(browser) = (unsafe { browser.as_ref() }) else {
+        return false;
+    };
+    // SAFETY: As above.
+    unsafe { with(session, |session| session.update(read::browser(browser))) }
 }
 
 unsafe extern "C" fn applied(

@@ -11,6 +11,7 @@ mod peers;
 mod proposal;
 mod replica;
 mod restart;
+mod sizes;
 mod snapshots;
 mod trace;
 mod unlock;

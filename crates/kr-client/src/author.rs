@@ -151,6 +151,7 @@ impl Author {
         let stage = replica.log.stage(segment, &vault.chain, context)?;
         let stage = trace.take(stage);
         replica.commit(stage, true, batch, trace)?;
+        replica.sizes.add(&sealed.envelope);
         batch.put(journal::outbox(sequence), sealed.envelope.clone());
         self.outbox.insert(sequence, sealed.envelope);
         self.declared = version;

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use kr_crypto::secret::Secret;
 use kr_engine::audit::{Role, TenantId};
 use kr_engine::frontier::VersionVector;
-use kr_engine::log::{DeviceHead, Op, Segment, SnapshotRef};
+use kr_engine::log::{DeviceHead, Gap, Op, Segment, SnapshotRef};
 use kr_engine::membership::{Reason, Record};
 use kr_engine::snapshot::Snapshot;
 use kr_engine::wire::membership::MembershipRecord;
@@ -59,12 +59,17 @@ fn sample_head() -> DeviceHead {
         digest: [0x11; 32],
         segments: number(428),
     };
+    let gap = Gap {
+        sequence: number(129),
+        tried: 428,
+    };
     DeviceHead {
         device: device(1),
         epoch: number(7),
         tip: Some(point(300, 0x22, 70_001)),
         applied: versions([(1, 300), (2, 128)]),
         snapshots: BTreeMap::from([([0x66; 16], reference)]),
+        gaps: BTreeMap::from([(device(2), gap)]),
     }
 }
 

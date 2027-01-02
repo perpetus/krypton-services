@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use kr_crypto::profile::Profile;
-use kr_engine::CollectionId;
-use kr_engine::log::SnapshotRef;
-use kr_engine::snapshot::Snapshot;
+use kr_engine::log::{Gap, SnapshotRef};
+use kr_engine::snapshot::{Snapshot, matches_cutoffs};
 use kr_engine::wire::snapshot::{SnapshotRecord, encode};
+use kr_engine::{CollectionId, DeviceId};
 use kr_features::collection::POLICY_VERSION;
 use kr_proto::diagnostics::{Entropy, Error, ErrorCode};
 use kr_proto::envelope::ObjectKind;
@@ -18,11 +18,17 @@ use crate::replica::Replica;
 use crate::trace::Trace;
 use crate::vault::VaultState;
 
-/// A snapshot is due after this many segments.
-const INTERVAL: u64 = 256;
-/// Each device waits this much longer than the one before it, so that usually
-/// only one of them writes.
-const STAGGER: u64 = 32;
+/// A snapshot is due once the segments since the last one have this many bytes
+/// together, and half as many as the snapshot itself. So the cost of snapshots
+/// goes with what the user changes, not with how much data there is.
+const MIN_LOG: u64 = 64 * 1024;
+/// Each device waits this part of it longer than the one before it, so that
+/// usually only one of them writes.
+const STAGGER: u64 = 8;
+/// This many times it helps a device that is stuck at once. After that, new
+/// snapshots also have to be worth it by this many segments.
+const HELP: usize = 3;
+const HELP_INTERVAL: u64 = 64;
 
 #[derive(Default)]
 pub(crate) struct Snapshots {
@@ -31,6 +37,9 @@ pub(crate) struct Snapshots {
     /// These are due however short the log is.
     fresh: BTreeSet<CollectionId>,
     too_large: BTreeSet<CollectionId>,
+    /// Segments that others can't read, and that got new snapshots for it. Once
+    /// has to do until this device starts again.
+    helped: BTreeSet<(DeviceId, NonZeroU64)>,
 }
 
 impl Snapshots {
@@ -65,8 +74,10 @@ impl Snapshots {
         batch: &mut Batch,
         trace: &Trace,
     ) -> Result<(), Error> {
-        let applied = replica.log.frontier().segments();
-        if applied == 0 {
+        let frontier = replica.log.frontier();
+        let applied = frontier.segments();
+        // While a removed device's log isn't read to its end, nobody could use it.
+        if applied == 0 || !matches_cutoffs(frontier, &vault.chain) {
             return Ok(());
         }
         let members = &vault.record(trace.context)?.members;
@@ -75,6 +86,12 @@ impl Snapshots {
             .iter()
             .filter(|(device, member)| *device < me && member.role.can_write())
             .count() as u64;
+        let stuck = self.stuck(replica);
+        let spare = if self.helped.len() < HELP {
+            0
+        } else {
+            HELP_INTERVAL
+        };
         for collection in replica.ids() {
             // Below its cut, a collection is further than the log.
             if self.pending.contains_key(&collection)
@@ -88,10 +105,21 @@ impl Snapshots {
                 .heads()
                 .map(|head| &head.snapshots)
                 .chain([replica.announced()])
-                .filter_map(|snapshots| Some(snapshots.get(&collection)?.segments.get()))
+                .filter_map(|snapshots| snapshots.get(&collection))
+                .filter(|snapshot| !replica.is_refused(snapshot))
+                .map(|snapshot| snapshot.segments.get())
+                // This device has read everything, so there is no more than that.
+                .filter(|segments| *segments <= applied)
                 .max()
                 .unwrap_or(0);
-            let is_due = applied >= latest.saturating_add(INTERVAL + STAGGER * rank);
+            let helps = |gap: &Gap| latest <= gap.tried && applied >= latest.saturating_add(spare);
+            for (device, gap) in stuck.iter().filter(|(_, gap)| helps(gap)) {
+                self.helped.insert((*device, gap.sequence));
+                self.fresh.insert(collection);
+            }
+            let limit = MIN_LOG.max(replica.size(&collection) / 2);
+            let limit = limit.saturating_add((limit / STAGGER).saturating_mul(rank));
+            let is_due = replica.sizes.estimate(applied - latest) >= limit;
             if !is_due && !self.fresh.contains(&collection) {
                 continue;
             }
@@ -109,6 +137,17 @@ impl Snapshots {
         Ok(())
     }
 
+    /// Where another device is stuck in a log that this one has read further. No
+    /// snapshot of up to `tried` segments helped it.
+    fn stuck(&self, replica: &Replica) -> Vec<(DeviceId, Gap)> {
+        let applied = replica.log.frontier();
+        let gaps = replica.log.heads().flat_map(|head| &head.gaps);
+        gaps.filter(|(device, gap)| applied.sequence(device) >= gap.sequence.get())
+            .filter(|(device, gap)| !self.helped.contains(&(**device, gap.sequence)))
+            .map(|(device, gap)| (*device, *gap))
+            .collect()
+    }
+
     pub fn request<P: Profile>(&self, vault: &VaultState<P>, io: &mut Io) {
         for (&collection, (reference, envelope)) in &self.pending {
             let purpose = Purpose::PutSnapshot(collection);
@@ -117,6 +156,13 @@ impl Snapshots {
                 io.put(key, envelope.clone(), PutMode::Immutable, purpose);
             }
         }
+    }
+
+    /// Something else has that name. The snapshot is written again under another.
+    pub fn conflict(&mut self, collection: CollectionId, batch: &mut Batch) {
+        self.pending.remove(&collection);
+        batch.delete(journal::snapshot(&collection));
+        self.fresh.insert(collection);
     }
 
     /// The snapshot is stored, so this device's next head can name it.

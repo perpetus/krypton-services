@@ -211,6 +211,9 @@ dependencies = [
 [[package]]
 name = "kr-proto"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "krypton-sync"

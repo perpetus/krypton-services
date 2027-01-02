@@ -96,6 +96,8 @@ pub struct State {
     pub journal: Journal,
     pub offers: Vec<Apply>,
     pub seen: Seen,
+    /// Spaces that this browser can't do without, by their id.
+    pub keeps: Vec<u64>,
     /// How many saves still work.
     pub saves_left: Option<usize>,
 }
@@ -103,17 +105,17 @@ pub struct State {
 pub struct Shared(Rc<RefCell<State>>);
 
 impl Host for Shared {
-    fn save(&mut self, batch: Batch) -> bool {
+    fn save(&mut self, batch: &Batch) -> bool {
         let mut state = self.0.borrow_mut();
         match &mut state.saves_left {
             None => (),
             Some(0) => return false,
             Some(left) => *left -= 1,
         }
-        for key in batch.deletes {
-            state.journal.remove(&key);
+        for key in &batch.deletes {
+            state.journal.remove(key);
         }
-        state.journal.extend(batch.puts);
+        state.journal.extend(batch.puts.clone());
         true
     }
 
@@ -278,13 +280,19 @@ impl Profile {
             return false;
         }
         let apply = state.offers.remove(0);
+        let keeps = state.keeps.clone();
         let browser = &mut state.browser;
         let answer = (browser.revision == apply.expects).then(|| {
             for (kind, items) in apply.lists {
                 let highest = items.iter().map(|item| item.id).max().unwrap_or(0);
                 let list = browser.lists.get_mut(&kind).unwrap();
                 list.next_id = list.next_id.max(highest + 1);
-                list.items = items;
+                let mut kept = std::mem::replace(&mut list.items, items);
+                kept.retain(|item| {
+                    let is_new = !list.items.iter().any(|other| other.id == item.id);
+                    kind == Kind::Spaces && is_new && keeps.contains(&item.id)
+                });
+                list.items.extend(kept);
             }
             browser.revision = apply.revision;
             browser.applied = apply.number;
@@ -339,7 +347,7 @@ impl Profile {
     pub fn open(&mut self) {
         let (host, setup) = self.setup();
         let journal = self.state.borrow().journal.clone();
-        self.session = Some(Session::open(host, setup, &journal).unwrap());
+        self.session = Some(Session::open(host, setup, journal).unwrap());
     }
 
     pub fn names(&self, kind: Kind) -> Vec<String> {

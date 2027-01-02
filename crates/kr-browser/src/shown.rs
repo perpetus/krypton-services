@@ -111,7 +111,9 @@ impl Shown {
         for (kind, target) in offer.targets {
             let list = browser.lists.get(&kind);
             let mirror = match list.filter(|_| browser.revision == offer.revision) {
-                Some(list) => target.clone().adopt(list.items.clone()),
+                Some(list) => target
+                    .clone()
+                    .adopt(list.items.clone(), self.mirrors.get(&kind)),
                 None => target.clone(),
             };
             if mirror.items().eq(target.items()) {

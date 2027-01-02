@@ -4,6 +4,7 @@
 mod browser;
 mod device;
 mod folder;
+mod hostile;
 mod members;
 mod random;
 mod recovery;

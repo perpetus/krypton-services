@@ -20,6 +20,7 @@ use kr_proto::scope::Scope;
 use kr_proto::wire::{Fields, Writer, once, push, required};
 
 use crate::io::{Changes, Plan};
+use crate::sizes::SegmentSizes;
 use crate::vault::Locator;
 
 pub const LOCATOR: &str = "locator";
@@ -126,6 +127,7 @@ pub struct Cursor {
     pub floor: VersionVector,
     /// This device's own snapshots.
     pub announced: BTreeMap<CollectionId, SnapshotRef>,
+    pub sizes: SegmentSizes,
 }
 
 impl Cursor {
@@ -145,6 +147,8 @@ impl Cursor {
                 write_reference(reference, entry);
             });
         }
+        record.uint(5, self.sizes.count);
+        record.uint(6, self.sizes.bytes);
         record.finish()
     }
 
@@ -164,6 +168,8 @@ impl Cursor {
                     let (collection, reference) = read_reference(field.bytes()?)?;
                     cursor.announced.insert(collection, reference);
                 }
+                5 => cursor.sizes.count = field.uint()?,
+                6 => cursor.sizes.bytes = field.uint()?,
                 _ => (),
             }
         }

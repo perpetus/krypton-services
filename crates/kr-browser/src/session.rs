@@ -14,6 +14,7 @@ use kr_engine::log::Op;
 use kr_engine::membership::Vault;
 use kr_proto::diagnostics::{Component, ComponentId, Context, Error, ErrorCode, TraceContext};
 use kr_proto::envelope::{ProfileId, VaultFlags};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::access::Access;
 use crate::catalog::{DEVICES, policies};
@@ -29,7 +30,7 @@ pub trait Host {
     /// Makes a batch durable in one transaction. The record `PRIVATE_KEYS` has
     /// to be encrypted first. After `false` the session does nothing more and
     /// has to be opened again.
-    fn save(&mut self, batch: Batch) -> bool;
+    fn save(&mut self, batch: &Batch) -> bool;
     /// Hands over what the browser should show. It answers later, with
     /// `Session::applied`.
     fn apply(&mut self, apply: Apply);
@@ -165,23 +166,24 @@ impl<H: Host> Session<H> {
     }
 
     /// Goes on from the journal.
-    pub fn open(host: H, setup: Setup, journal: &Journal) -> Result<Self, Trouble> {
+    pub fn open(host: H, setup: Setup, mut journal: Journal) -> Result<Self, Trouble> {
         let context = context();
         let damaged = |code| Trouble::from(context.error(code));
         let keys = journal
-            .get(PRIVATE_KEYS)
+            .remove(PRIVATE_KEYS)
+            .map(Zeroizing::new)
             .ok_or_else(|| damaged(ErrorCode::CryptoKey))?;
-        let identity = records::decode_keys(keys, context)?;
+        let identity = records::decode_keys(&keys, context)?;
         let device = identity.device;
         let client = Client::open(
             (Fips1, identity),
-            journal,
+            &journal,
             &policies(),
             Box::new(SystemEntropy),
             context,
         )?;
-        let shown = Shown::restore(journal, setup.browser.clone()).map_err(damaged)?;
-        let access = Access::restore(journal).map_err(damaged)?;
+        let shown = Shown::restore(&journal, setup.browser.clone()).map_err(damaged)?;
+        let access = Access::restore(&journal).map_err(damaged)?;
         let mut session = Self::new(host, setup, (client, device), shown, access);
         session.is_set_up = journal.contains_key(SET_UP);
         session.is_behind = true;
@@ -196,13 +198,13 @@ impl<H: Host> Session<H> {
         host: H,
         setup: Setup,
         client: (Client<Fips1>, DeviceId),
-        keys: Vec<u8>,
+        mut keys: Zeroizing<Vec<u8>>,
         access: Access,
     ) -> Self {
         let shown = Shown::new(setup.browser.clone());
         let mut session = Self::new(host, setup, client, shown, access);
         let mut batch = Batch::default();
-        batch.put(PRIVATE_KEYS, keys);
+        batch.put(PRIVATE_KEYS, std::mem::take(&mut *keys));
         session.is_changed = true;
         session.save(batch);
         session.run();
@@ -366,7 +368,11 @@ impl<H: Host> Session<H> {
                 batch.put(SET_UP, vec![1]);
             }
         }
-        if !self.host.save(batch) {
+        let is_saved = self.host.save(&batch);
+        if let Some(keys) = batch.puts.get_mut(PRIVATE_KEYS) {
+            keys.zeroize();
+        }
+        if !is_saved {
             self.is_over = true;
             self.trouble.add(Problem::Failed.into());
         }

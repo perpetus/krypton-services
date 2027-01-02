@@ -14,7 +14,7 @@ Version 1 of the browser's collections. All of them use the policy [`lww-map/1`]
 - **Entities.** An entity that all devices have from the start has a small number as its id, written as a big-endian 128-bit value. Every other id is random, and its first eight bytes are never all zero.
 - **Values** are text in UTF-8. Numbers are decimal, without a sign or leading zeros. Yes is `1` and no is `0`.
 - **A value has at most 16 KiB.** A longer one stays on its device, and the entity's other fields still sync.
-- **Field 1 is the position** in lists. It is the [ordered tree's position](../wire/merge-policies.md) as digit pairs: each digit has 4 bytes and the 16 bytes of whoever made it, big-endian. Entities without one come last. Equal positions are ordered by entity id.
+- **Field 1 is the position** in lists. It is an [ordered tree's position](../wire/merge-policies.md): 1 to 64 digits of 2 bytes each, big-endian, and the last one isn't zero. If nothing fits between two positions or behind the last one, the device gives the list new positions. Entities without one come last. Equal positions are ordered by entity id.
 - **Unknown fields and entities stay untouched.** A device neither shows nor deletes them.
 - **Received values aren't trusted.** The browser checks each one like a value from its own preferences file, and keeps its own where the new one isn't valid.
 - Numbers of collections, entities and fields are never used again for something else.
@@ -85,7 +85,7 @@ Entity `1` is the first Space. Every browser has it from the start and nobody ca
 | 4 | Color as a number, `0` for none |
 | 5 | Theme as JSON, the way the browser's preferences keep it. Missing if the Space has none |
 
-A Space's profile, container and tabs belong to one device and stay there. If a Space is deleted elsewhere, its tabs on this device are kept and move to the first Space.
+A Space's profile, container and tabs belong to one device and stay there. If a Space is deleted elsewhere, its tabs on this device are kept and move to the first Space. A browser that can't move them right now keeps showing the Space. It stays deleted for everybody else, and what the browser does with it doesn't sync.
 
 ## `essentials`
 

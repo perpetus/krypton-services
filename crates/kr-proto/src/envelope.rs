@@ -20,6 +20,13 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
+    const fn major(self) -> u8 {
+        match self {
+            Self::Membership => 2,
+            _ => 1,
+        }
+    }
+
     pub const fn max_body(self) -> usize {
         match self {
             Self::Segment => 1024 * 1024,
@@ -147,7 +154,7 @@ impl Header {
     pub fn encode(self) -> [u8; HEADER_SIZE] {
         let mut bytes = [0; HEADER_SIZE];
         bytes[..4].copy_from_slice(MAGIC);
-        bytes[4] = 1;
+        bytes[4] = self.kind.major();
         bytes[6] = self.kind as u8;
         bytes[7] = self.profile as u8;
         bytes[8] = 1; // Protobuf within the authenticated body.
@@ -160,7 +167,8 @@ impl Header {
         if &bytes[..4] != MAGIC {
             return Err(ErrorCode::ProtoFraming);
         }
-        if bytes[4] != 1 || bytes[5] != 0 || bytes[8] != 1 || bytes[9..12] != [0; 3] {
+        let kind = ObjectKind::from_wire(bytes[6])?;
+        if bytes[4] != kind.major() || bytes[5] != 0 || bytes[8] != 1 || bytes[9..12] != [0; 3] {
             return Err(ErrorCode::ProtoUnsupported);
         }
         let number = |range: std::ops::Range<usize>| {
@@ -169,7 +177,7 @@ impl Header {
                 .fold(0, |value, &byte| value << 8 | u64::from(byte))
         };
         Self::bounded(
-            ObjectKind::from_wire(bytes[6])?,
+            kind,
             ProfileId::from_wire(bytes[7])?,
             NonZeroU64::new(number(16..24)).ok_or(ErrorCode::ProtoFraming)?,
             number(12..16) as usize,
@@ -277,7 +285,7 @@ impl<'a> Envelope<'a> {
     }
 
     pub fn verify(
-        self,
+        &self,
         context: &ObjectContext<'_>,
         verifier: &impl SignatureVerifier,
         diagnostics: Context,

@@ -87,6 +87,17 @@ pub struct DeviceHead {
     pub tip: Option<LogPoint>,
     pub applied: VersionVector,
     pub snapshots: BTreeMap<CollectionId, SnapshotRef>,
+    /// Where this device is stuck in the logs of others.
+    pub gaps: BTreeMap<DeviceId, Gap>,
+}
+
+/// A segment that a device can't read. Without a snapshot that covers it, it
+/// can't go on in that log.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gap {
+    pub sequence: NonZeroU64,
+    /// Snapshots of up to this many segments didn't help.
+    pub tried: u64,
 }
 
 /// The host supplies authorized records. It persists a stage before applying
@@ -155,11 +166,8 @@ impl Log {
         if head.applied.sequence(&head.device) != next {
             return Err(context.error(ErrorCode::EngineChainConflict));
         }
-        if let (Some(applied), Some(tip)) = (self.applied.point(&head.device), head.tip)
-            && applied.sequence == tip.sequence
-            && applied != tip
-        {
-            return Err(context.error(ErrorCode::EngineChainConflict));
+        if let (Some(applied), Some(tip)) = (self.applied.point(&head.device), head.tip) {
+            validate_points(applied, tip, context)?;
         }
         if let Some(tip) = head.tip {
             self.validate_snapshot_points(head.device, tip, context)?;
@@ -355,7 +363,8 @@ fn required_from(
         })
 }
 
-pub(crate) fn validate_points(a: LogPoint, b: LogPoint, context: Context) -> Result<(), Error> {
+/// The sequence, Lamport clock, and digest must agree within one log.
+pub fn validate_points(a: LogPoint, b: LogPoint, context: Context) -> Result<(), Error> {
     if a.sequence.cmp(&b.sequence) != a.lamport.cmp(&b.lamport)
         || (a.sequence == b.sequence && a.digest != b.digest)
     {

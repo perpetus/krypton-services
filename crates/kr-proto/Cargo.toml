@@ -5,5 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
 [lints]
 workspace = true

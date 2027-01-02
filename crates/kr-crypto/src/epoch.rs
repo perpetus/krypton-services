@@ -1,7 +1,7 @@
 //! The body of a membership object: the epoch key wrapped for every member,
 //! then the record sealed under that key. One write publishes the whole epoch.
 //!
-//! `count: u16 ‖ count × (device route ‖ wrapped key) ‖ sealed record`
+//! `count: u16 ‖ count × (device route ‖ wrapped key) ‖ commitment ‖ sealed record`
 
 use std::collections::BTreeMap;
 
@@ -18,6 +18,7 @@ use crate::secret::Secret;
 const WRAP_DOMAIN: &[u8] = b"Krypton sync key wrap v1\0";
 const COUNT_SIZE: usize = 2;
 const ROUTE_SIZE: usize = 16;
+const COMMITMENT_SIZE: usize = 32;
 
 /// What a new epoch is made of.
 pub struct Epoch<'a> {
@@ -41,8 +42,9 @@ pub fn seal<P: Profile>(
     } = epoch;
     let count = u16::try_from(members.len()).map_err(|_| context.error(ErrorCode::CryptoInput))?;
     let wraps = COUNT_SIZE + members.len() * (ROUTE_SIZE + P::WRAPPED_SIZE);
-    let header = Header::new(object, wraps + record.len() + P::SEAL_OVERHEAD, context)?;
-    let mut body = Vec::with_capacity(wraps + record.len() + P::SEAL_OVERHEAD);
+    let size = wraps + COMMITMENT_SIZE + record.len() + P::SEAL_OVERHEAD;
+    let header = Header::new(object, size, context)?;
+    let mut body = Vec::with_capacity(size);
     body.extend_from_slice(&count.to_be_bytes());
     for (route, public_key) in members {
         body.extend_from_slice(route);
@@ -53,6 +55,7 @@ pub fn seal<P: Profile>(
             context,
         )?);
     }
+    body.extend_from_slice(&profile.epoch_commitment(epoch.key, &object.scope, context)?);
     let key = object_key(
         profile,
         epoch.vault_key,
@@ -71,6 +74,7 @@ pub struct SealedEpoch<'a> {
     verified: VerifiedEnvelope<'a>,
     wraps: &'a [u8],
     wrap_size: usize,
+    commitment: &'a [u8; COMMITMENT_SIZE],
     record: &'a [u8],
 }
 
@@ -84,16 +88,24 @@ impl<'a> SealedEpoch<'a> {
         let entry = ROUTE_SIZE + P::WRAPPED_SIZE;
         let split = || {
             let (count, rest) = verified.sealed_body().split_first_chunk::<COUNT_SIZE>()?;
-            rest.split_at_checked(usize::from(u16::from_be_bytes(*count)) * entry)
+            let (wraps, rest) =
+                rest.split_at_checked(usize::from(u16::from_be_bytes(*count)) * entry)?;
+            let (commitment, record) = rest.split_first_chunk::<COMMITMENT_SIZE>()?;
+            Some((wraps, commitment, record))
         };
-        let (wraps, record) = split()
-            .filter(|_| verified.header().kind() == ObjectKind::Membership)
+        let (wraps, commitment, record) = split()
+            .filter(|(wraps, _, record)| {
+                verified.header().kind() == ObjectKind::Membership
+                    && !wraps.is_empty()
+                    && record.len() > P::SEAL_OVERHEAD
+            })
             .ok_or_else(|| proto(context, ErrorCode::ProtoBody))?;
         let sealed = Self {
             scope,
             verified,
             wraps,
             wrap_size: P::WRAPPED_SIZE,
+            commitment,
             record,
         };
         // Ascending order also means that no device appears twice.
@@ -128,10 +140,15 @@ impl<'a> SealedEpoch<'a> {
         &self,
         profile: &P,
         object: &ObjectContext<'_>,
-        vault_key: &Secret,
+        epoch_key: &Secret,
         context: Context,
     ) -> Result<AuthenticatedBody, Error> {
-        let key = object_key(profile, vault_key, ObjectKind::Membership, object, context)?;
+        let commitment = profile.epoch_commitment(epoch_key, &object.scope, context)?;
+        aws_lc_rs::constant_time::verify_slices_are_equal(self.commitment, &commitment)
+            .map_err(|_| proto(context, ErrorCode::ProtoAuthentication))?;
+        let vault_key =
+            profile.collection_key(epoch_key, &object.scope.vault_id, &[0; 16], context)?;
+        let key = object_key(profile, &vault_key, ObjectKind::Membership, object, context)?;
         self.verified
             .open_part(self.record, &Opener { profile, key }, context)
     }

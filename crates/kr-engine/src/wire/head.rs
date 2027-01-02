@@ -2,14 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use kr_proto::CollectionId;
 use kr_proto::diagnostics::ErrorCode;
 use kr_proto::scope::{self, Scope};
 use kr_proto::wire::{Fields, Writer, once, required};
+use kr_proto::{CollectionId, DeviceId};
 
+use super::MAX_DEVICES;
 use super::{positive, read_point, read_version, write_point, write_versions};
 use crate::frontier::VersionVector;
-use crate::log::{DeviceHead, SnapshotRef};
+use crate::log::{DeviceHead, Gap, SnapshotRef};
 
 const MAX_SNAPSHOTS: usize = 256;
 
@@ -29,6 +30,13 @@ pub fn encode(scope: &Scope, head: &DeviceHead) -> Vec<u8> {
             entry.uint(4, snapshot.segments.get());
         });
     }
+    for (device, gap) in &head.gaps {
+        record.message(8, |entry| {
+            entry.present(1, device);
+            entry.uint(2, gap.sequence.get());
+            entry.uint(3, gap.tried);
+        });
+    }
     record.finish()
 }
 
@@ -36,6 +44,7 @@ pub fn decode(record: &[u8], expected: &Scope) -> Result<DeviceHead, ErrorCode> 
     let (mut scope, mut device, mut tip) = (None, None, None);
     let mut applied = VersionVector::default();
     let mut snapshots = BTreeMap::new();
+    let mut gaps = BTreeMap::new();
     for field in Fields::new(record) {
         let field = field?;
         match field.number {
@@ -48,6 +57,12 @@ pub fn decode(record: &[u8], expected: &Scope) -> Result<DeviceHead, ErrorCode> 
                 if snapshots.len() == MAX_SNAPSHOTS
                     || snapshots.insert(collection, snapshot).is_some()
                 {
+                    return Err(ErrorCode::ProtoBody);
+                }
+            }
+            8 => {
+                let (device, gap) = gap(field.bytes()?)?;
+                if gaps.len() == MAX_DEVICES || gaps.insert(device, gap).is_some() {
                     return Err(ErrorCode::ProtoBody);
                 }
             }
@@ -65,7 +80,28 @@ pub fn decode(record: &[u8], expected: &Scope) -> Result<DeviceHead, ErrorCode> 
         tip: tip.map(|(_, point)| point),
         applied,
         snapshots,
+        gaps,
     })
+}
+
+fn gap(message: &[u8]) -> Result<(DeviceId, Gap), ErrorCode> {
+    let (mut device, mut sequence, mut tried) = (None, None, None);
+    for field in Fields::new(message) {
+        let field = field?;
+        match field.number {
+            1 => once(&mut device, field.array()?)?,
+            2 => once(&mut sequence, positive(field.uint()?)?)?,
+            3 => once(&mut tried, field.uint()?)?,
+            _ => (),
+        }
+    }
+    Ok((
+        required(device)?,
+        Gap {
+            sequence: required(sequence)?,
+            tried: tried.unwrap_or(0),
+        },
+    ))
 }
 
 fn snapshot(message: &[u8]) -> Result<(CollectionId, SnapshotRef), ErrorCode> {

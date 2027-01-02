@@ -36,7 +36,7 @@ pub extern "C" fn krypton_sync_get_api(version: u32) -> *const KsApi<KsSession> 
 const _: () = {
     struct NoHost;
     impl Host for NoHost {
-        fn save(&mut self, _: Batch) -> bool {
+        fn save(&mut self, _: &Batch) -> bool {
             false
         }
         fn apply(&mut self, _: Apply) {}

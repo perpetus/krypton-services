@@ -48,6 +48,7 @@ The only object that its author replaces. It says where the author's log ends.
 - `tip` is the last segment, with its digest and last Lamport value. A device that hasn't written anything has none.
 - `applied` is how far the author has read every log. Its own entry equals the tip.
 - `snapshots` names at most one snapshot per collection and at most 256 in all. `segments` is the sum of all sequences in the snapshot's frontier, so readers can compare snapshots without loading them.
+- `gaps` names at most one segment per log that the device can't read, see [the sync procedure](sync-procedure.md). It is a request, not a statement about what is stored.
 
 A reader keeps the newest head that it has seen of each device:
 
@@ -63,7 +64,9 @@ One collection's merged state at one point of all logs.
 - `chunk_ids` lists the chunks that the state refers to, at most 65,536, each once.
 - The ID is assigned before sealing. It is `keyed_id(routing key, "snapshot", 32 random bytes)` (ADR-17).
 - A snapshot is accepted through the head that names it: by the digest of its exact envelope, and only if its frontier adds up to the `segments` stated there.
-- A snapshot that covers more of a removed device's log than the cutoff allows doesn't count, and neither does one that disagrees with the cutoff's digest.
+- A snapshot counts only if its frontier holds each removed device's log exactly up to the cutoff, or nothing of a device that has none. If it holds more, its author hadn't heard of the removal. If it holds less, nothing shows that this is part of the log that leads to the cutoff.
+- The frontier names only devices that may write or once could.
+- A signature says who wrote a snapshot, not that it is right. A reader has to [check where it ends](sync-procedure.md#snapshots-and-starting-over).
 
 Snapshots hold no tombstones of their own. Each merge policy keeps the ones that it needs.
 
@@ -76,16 +79,18 @@ An epoch says who belongs to the vault, and gives each of them its key. The obje
 ```text
 count      2 bytes, unsigned big-endian
 count x    member's device route (16 bytes) | epoch key wrapped for that member (1,201 bytes in kr-fips-1)
+32 bytes   commitment to the epoch key
 rest       the record, sealed under this epoch's own key
 ```
 
 - The routes strictly ascend. They are exactly the routes of the record's members.
 - Each wrap's associated data is `Krypton sync key wrap v1`, one zero byte, the scope as the [envelope](envelope.md) encodes it (`tenant_id` to `epoch`), and the route.
+- A reader unwraps the epoch key, compares its [commitment](../profiles/kr-fips-1.md#keys-and-names) and only then opens the record. AES-GCM doesn't tie a ciphertext to one key. Without the commitment, a member could build one epoch that two others open with different keys and read as different records.
 - The record's object key comes from the epoch key inside the wraps, like any other object that belongs to no collection.
 
 **Record:**
 
-- `members` has at most 4,096 entries and at least one owner. Public keys have the profile's exact sizes.
+- `members` has at most 4,096 entries and at least one owner. Public keys have the profile's exact sizes. A new member's keys have to be valid keys, otherwise the epoch isn't. Nobody could wrap a later epoch key for such a member.
 - `previous_record_digest` is of the previous epoch's exact envelope.
 - `previous_epoch_key` is the key of the epoch before. So one member's private key opens the newest epoch, and through it all of history. Data is never encrypted again when members or keys change.
 - `routing_key` gives the names of stored objects. It is the same in every epoch.

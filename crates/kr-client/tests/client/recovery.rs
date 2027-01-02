@@ -9,6 +9,9 @@ use crate::device::{context, settle, vault};
 use crate::random::Random;
 use crate::store::Store;
 
+/// Where the lowest byte of the epoch is in an envelope.
+const EPOCH: usize = 23;
+
 fn is_unreadable(notice: &Notice) -> bool {
     matches!(notice, Notice::Unreadable(..))
 }
@@ -86,6 +89,10 @@ fn snapshots_of_different_ages_are_not_shown_together() {
         let mut new = devices[1].admit(Role::Owner, &mut store, &mut random);
         let is_segment = |request: &Request| matches!(request, Request::Get { key, .. } if key.as_str().contains("/s/"));
         new.sync();
+        // It looks at a few of them to see whether the snapshots fit the logs.
+        while new.restarts == 0 {
+            new.answer(0, &mut store, true);
+        }
         new.settle_except(&mut store, is_segment);
         assert!(new.restarts == 1 && !new.waiting.is_empty() && !new.has(&late));
         new.settle(&mut store);
@@ -161,6 +168,221 @@ fn a_damaged_head_does_not_stop_the_others() {
     store.objects.insert(key, good);
     settle(&mut devices, &mut store);
     assert!(devices[0].has(&late));
+}
+
+/// Whoever is stuck asks for a snapshot, and anyone who has read on writes one.
+#[test]
+fn a_segment_that_nobody_can_read_any_more_is_made_up_for() {
+    for is_gone in [false, true] {
+        let (mut store, mut random) = (Store::default(), Random::new(23));
+        let mut devices = vault(3, &mut store, &mut random);
+        let before = store.objects.clone();
+        let damaged = devices[1].bookmark(&mut random);
+        devices[1].sync_fully(&mut store);
+        let later = devices[1].bookmark(&mut random);
+        devices[1].sync_fully(&mut store);
+        devices[2].sync_fully(&mut store);
+        let mut keys = store.keys_with("/s/");
+        keys.retain(|key| !before.contains_key(key));
+        if is_gone {
+            store.objects.remove(&keys[0]);
+        } else {
+            store.objects.get_mut(&keys[0]).unwrap()[200] ^= 1;
+        }
+        // The author is away. The third device helps just as well.
+        for _ in 0..6 {
+            devices[0].sync_fully(&mut store);
+            devices[2].sync_fully(&mut store);
+        }
+        assert!(devices[0].has(&damaged) && devices[0].has(&later));
+        let snapshots = store.keys_with("/n/").len();
+        settle(&mut devices, &mut store);
+        for _ in 0..6 {
+            settle(&mut devices, &mut store);
+        }
+        assert_eq!(store.keys_with("/n/").len(), snapshots);
+        assert!(!devices[0].client.is_idle() || devices[0].client.is_current());
+    }
+}
+
+/// Snapshots are written for as much new data as makes them worth it, however
+/// many edits that is.
+#[test]
+fn a_snapshot_waits_until_the_log_is_large_enough() {
+    for (value, limit) in [(16, 64 * 1024), (12_000, 64 * 1024)] {
+        let (mut store, mut random) = (Store::default(), Random::new(30));
+        let mut devices = vault(2, &mut store, &mut random);
+        let snapshots = store.keys_with("/n/").len();
+        let entry = devices[0].bookmark(&mut random);
+        for _ in 0..200 {
+            if store.keys_with("/n/").len() > snapshots {
+                break;
+            }
+            devices[0].write(entry, 1, &vec![random.pick(&[1, 2, 3]).unwrap(); value]);
+            for device in &mut devices {
+                device.sync_fully(&mut store);
+                // What it saw before a restart counts too.
+                device.reopen();
+            }
+        }
+        let segments = store.keys_with("/s/");
+        let log: usize = segments.iter().map(|key| store.objects[key].len()).sum();
+        assert!((limit..limit * 5 / 4).contains(&log), "{log} for {value}");
+        settle(&mut devices, &mut store);
+        // Only one of the two wrote them.
+        let written = store.keys_with("/n/").len() - snapshots;
+        assert_eq!(written, policies().len());
+    }
+}
+
+/// A segment that is only late costs nobody a snapshot.
+#[test]
+fn a_late_segment_is_waited_for() {
+    let (mut store, mut random) = (Store::default(), Random::new(24));
+    let mut devices = vault(2, &mut store, &mut random);
+    let before = store.objects.clone();
+    let late = devices[1].bookmark(&mut random);
+    devices[1].sync_fully(&mut store);
+    let key = newest(&store, &before, "/s/");
+    let good = store.objects.remove(&key).unwrap();
+    let snapshots = store.keys_with("/n/").len();
+    for _ in 0..3 {
+        devices[0].sync_fully(&mut store);
+        devices[1].sync_fully(&mut store);
+    }
+    assert!(devices[0].took(is_unreadable) && !devices[0].client.is_current());
+    store.objects.insert(key, good);
+    settle(&mut devices, &mut store);
+    assert!(devices[0].has(&late));
+    assert_eq!(store.keys_with("/n/").len(), snapshots);
+}
+
+/// On a drive that is always late, a device soon stops asking for snapshots.
+#[test]
+fn a_slow_drive_costs_ever_fewer_snapshots() {
+    let (mut store, mut random) = (Store::default(), Random::new(29));
+    let mut devices = vault(2, &mut store, &mut random);
+    let snapshots = store.keys_with("/n/").len();
+    for _ in 0..20 {
+        let before = store.objects.clone();
+        let late = devices[1].bookmark(&mut random);
+        devices[1].sync_fully(&mut store);
+        let key = newest(&store, &before, "/s/");
+        let good = store.objects.remove(&key).unwrap();
+        for _ in 0..6 {
+            devices[0].sync_fully(&mut store);
+            devices[1].sync_fully(&mut store);
+        }
+        store.objects.insert(key, good);
+        settle(&mut devices, &mut store);
+        assert!(devices[0].has(&late));
+    }
+    let helped = (store.keys_with("/n/").len() - snapshots) / policies().len();
+    assert_eq!(helped, 1);
+}
+
+/// A third device has read what the two of them can't read any more.
+#[test]
+fn devices_that_are_stuck_at_each_other_get_help() {
+    let (mut store, mut random) = (Store::default(), Random::new(25));
+    let mut devices = vault(3, &mut store, &mut random);
+    let before = store.objects.clone();
+    let mut new = Vec::new();
+    for device in &mut devices[..2] {
+        for _ in 0..3 {
+            new.push(device.bookmark(&mut random));
+            device.publish();
+            device.settle(&mut store);
+        }
+    }
+    devices[2].sync_fully(&mut store);
+    for key in store.keys_with("/s/") {
+        if !before.contains_key(&key) {
+            store.objects.insert(key, vec![3; 700]);
+        }
+    }
+    for _ in 0..8 {
+        for device in &mut devices {
+            device.sync_fully(&mut store);
+            assert_eq!(device.stopped(), None);
+        }
+    }
+    settle(&mut devices, &mut store);
+    assert!(new.iter().all(|id| devices.iter().all(|it| it.has(id))));
+}
+
+/// A snapshot isn't worth it if this device would have to read something of its
+/// own again that is damaged too. It keeps what it has.
+#[test]
+fn a_device_never_gives_up_what_it_could_not_read_again() {
+    let (mut store, mut random) = (Store::default(), Random::new(28));
+    let mut devices = vault(2, &mut store, &mut random);
+    let before = store.objects.clone();
+    let mut new = Vec::new();
+    for device in &mut devices {
+        new.push(device.bookmark(&mut random));
+        device.publish();
+        device.settle(&mut store);
+    }
+    for key in store.keys_with("/s/") {
+        if !before.contains_key(&key) {
+            store.objects.insert(key, vec![3; 700]);
+        }
+    }
+    for _ in 0..8 {
+        for (device, mine) in devices.iter_mut().zip(&new) {
+            device.sync_fully(&mut store);
+            assert_eq!((device.stopped(), device.restarts), (None, 0));
+            assert!(device.has(mine));
+        }
+    }
+    // They still hear of each other's later edits, as far as those don't build
+    // on what is lost, and go on by themselves.
+    devices[0].reopen();
+    assert!(devices[0].has(&new[0]));
+}
+
+#[test]
+fn a_device_replaces_its_own_damaged_head() {
+    let (mut store, mut random) = (Store::default(), Random::new(26));
+    let mut devices = vault(2, &mut store, &mut random);
+    let before = store.objects.clone();
+    let first = devices[0].bookmark(&mut random);
+    devices[0].sync_fully(&mut store);
+    let is_new =
+        |(key, bytes): &(&String, &Vec<u8>)| before.get(*key).is_some_and(|old| old != *bytes);
+    let key = store.objects.iter().find(is_new).unwrap().0.clone();
+    let good = store.objects[&key].clone();
+    let mut later_epoch = good.clone();
+    later_epoch[EPOCH] ^= 1;
+    for bad in [Vec::new(), good[..90].to_vec(), vec![0; 300], later_epoch] {
+        store.objects.insert(key.clone(), bad.clone());
+        devices[0].reopen();
+        devices[0].sync_fully(&mut store);
+        assert_eq!(devices[0].stopped(), None);
+        assert!(store.objects[&key] != bad);
+        settle(&mut devices, &mut store);
+        assert!(devices[1].has(&first));
+    }
+}
+
+/// A device can't tell what an epoch says that it doesn't find. But it doesn't
+/// call itself up to date either.
+#[test]
+fn a_missing_epoch_is_noticed() {
+    let (mut store, mut random) = (Store::default(), Random::new(27));
+    let mut devices = vault(3, &mut store, &mut random);
+    let before = store.objects.clone();
+    devices[0].change(Change::Rotate, &mut store);
+    let key = newest(&store, &before, "/m/");
+    let good = store.objects.remove(&key).unwrap();
+    let new = devices[0].bookmark(&mut random);
+    devices[0].sync_fully(&mut store);
+    devices[1].sync_fully(&mut store);
+    assert!(devices[1].took(is_unreadable) && !devices[1].has(&new));
+    store.objects.insert(key, good);
+    settle(&mut devices, &mut store);
+    assert!(devices[1].has(&new));
 }
 
 #[test]
